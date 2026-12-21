@@ -34,6 +34,33 @@ fi
 exit 0
 EOF
 	chmod +x "${STUBDIR}/dnf-automatic"
+	: > "${STUBDIR}/upgrades"
+	: > "${STUBDIR}/applied"
+	: > "${STUBDIR}/order"
+	cat > "${STUBDIR}/dnf" << EOF
+#!/bin/bash
+set -euo pipefail
+printf 'dnf %s\n' "\$*" >> "${STUBDIR}/order"
+if [[ "\${1:-}" == "-q" ]]; then
+	shift
+fi
+if [[ "\${1:-}" == "repoquery" ]]; then
+	if printf '%s\n' "\$*" | grep -q -- '--upgrades'; then
+		cat "${STUBDIR}/upgrades"
+		exit 0
+	fi
+	exit 0
+fi
+if printf '%s\n' "\$*" | grep -q 'upgrade'; then
+	for arg in "\$@"; do
+		[[ "\$arg" == -* || "\$arg" == "upgrade" || "\$arg" == "-q" ]] && continue
+		printf '%s\n' "\$arg" >> "${STUBDIR}/applied"
+	done
+	exit 0
+fi
+exit 0
+EOF
+	chmod +x "${STUBDIR}/dnf"
 	cat > "${STUBDIR}/reboot" << EOF
 #!/bin/bash
 printf '%s\n' "\$*" > "${REBOOT_LOG}"
@@ -49,6 +76,8 @@ teardown_stub() {
 run_runner() {
 	NMSPRIME_AUTO_UPDATES_CONF="${CONF}" \
 	NMSPRIME_AUTO_UPDATES_DNF_AUTOMATIC="${STUBDIR}/dnf-automatic" \
+	NMSPRIME_AUTO_UPDATES_DNF="${STUBDIR}/dnf" \
+	NMSPRIME_AUTO_UPDATES_UPGRADES="${STUBDIR}/upgrades" \
 	NMSPRIME_AUTO_UPDATES_REBOOT="${STUBDIR}/reboot" \
 	STUB_DNF_AUTOMATIC_FAIL="${STUB_DNF_AUTOMATIC_FAIL:-0}" \
 	"${RUNNER}"
@@ -132,8 +161,85 @@ test_run_is_logged() {
 	teardown_stub
 }
 
+test_untagged_same_major_minor_patches_are_applied() {
+	setup_stub
+	cat > "${STUBDIR}/upgrades" << 'EOF'
+php|8.5.11|8.5.14|remi-modular|untagged
+grafana|12.3.2|12.3.11|grafana|untagged
+postgresql16|16.10|16.12|pgdg|untagged
+EOF
+	run_runner >/dev/null
+	grep -qx 'php-8.5.14' "${STUBDIR}/applied" || fail "PHP 8.5 patch was not applied"
+	grep -qx 'grafana-12.3.11' "${STUBDIR}/applied" || fail "Grafana 12.3 patch was not applied"
+	grep -qx 'postgresql16-16.12' "${STUBDIR}/applied" || fail "PostgreSQL 16 patch was not applied"
+	pass "untagged same-major.minor patches are applied"
+	teardown_stub
+}
+
+test_major_or_minor_jumps_are_skipped() {
+	setup_stub
+	cat > "${STUBDIR}/upgrades" << 'EOF'
+grafana|12.3.2|13.4.0|grafana|untagged
+telegraf|1.37.1|1.41.0|influxdata|untagged
+timescaledb-2-postgresql-16|2.25.2|2.32.3|timescale_timescaledb|untagged
+EOF
+	run_runner >/dev/null
+	grep -q 'grafana' "${STUBDIR}/applied" && fail "Grafana major jump was applied"
+	grep -q 'telegraf' "${STUBDIR}/applied" && fail "Telegraf minor jump was applied"
+	grep -q 'timescaledb' "${STUBDIR}/applied" && fail "Timescale minor jump was applied"
+	pass "major or minor jumps from untagged repos are skipped"
+	teardown_stub
+}
+
+test_helper_leaves_nmsprime_packages_untouched() {
+	setup_stub
+	cat > "${STUBDIR}/origins" << 'EOF'
+prometheus|nmsprime-os
+nmsprime-base|nmsprime-os
+php|remi-modular
+EOF
+	cat > "${STUBDIR}/upgrades" << 'EOF'
+prometheus|2.55.0|2.55.1|nmsprime-os|untagged
+nmsprime-base|4.0.0|4.0.1|nmsprime-os|untagged
+php|8.5.11|8.5.14|remi-modular|untagged
+EOF
+	NMSPRIME_AUTO_UPDATES_ORIGINS="${STUBDIR}/origins" run_runner >/dev/null
+	grep -q 'prometheus' "${STUBDIR}/applied" && fail "nmsprime-os package was updated"
+	grep -q 'nmsprime-base' "${STUBDIR}/applied" && fail "nmsprime-* package was updated"
+	grep -qx 'php-8.5.14' "${STUBDIR}/applied" || fail "allowed untagged patch was not applied"
+	pass "helper leaves nmsprime packages untouched"
+	teardown_stub
+}
+
+test_official_and_helper_updates_do_not_overlap() {
+	setup_stub
+	cat > "${STUBDIR}/dnf-automatic" << EOF
+#!/bin/bash
+printf 'dnf-automatic start\n' >> "${STUBDIR}/order"
+sleep 0.2
+printf 'dnf-automatic end\n' >> "${STUBDIR}/order"
+exit 0
+EOF
+	chmod +x "${STUBDIR}/dnf-automatic"
+	cat > "${STUBDIR}/upgrades" << 'EOF'
+php|8.5.11|8.5.14|remi-modular|untagged
+EOF
+	run_runner >/dev/null
+	local official_end helper_start
+	official_end="$(grep -n 'dnf-automatic end' "${STUBDIR}/order" | cut -d: -f1)"
+	helper_start="$(grep -n 'dnf .*upgrade' "${STUBDIR}/order" | cut -d: -f1)"
+	[[ -n "${official_end}" && -n "${helper_start}" ]] || fail "could not observe both update steps"
+	[[ "${helper_start}" -gt "${official_end}" ]] || fail "helper update overlapped the official update"
+	pass "official and helper updates do not overlap"
+	teardown_stub
+}
+
 test_official_security_updates_are_applied
 test_nmsprime_packages_are_not_updated
 test_noop_run_exits_cleanly
 test_failed_update_is_logged_and_retried_later
 test_run_is_logged
+test_untagged_same_major_minor_patches_are_applied
+test_major_or_minor_jumps_are_skipped
+test_helper_leaves_nmsprime_packages_untouched
+test_official_and_helper_updates_do_not_overlap

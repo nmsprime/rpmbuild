@@ -3,6 +3,7 @@ set -euo pipefail
 
 CONF="${NMSPRIME_AUTO_UPDATES_CONF:-/etc/nmsprime-auto-updates/automatic.conf}"
 DNF_AUTOMATIC="${NMSPRIME_AUTO_UPDATES_DNF_AUTOMATIC:-/usr/bin/dnf-automatic}"
+DNF="${NMSPRIME_AUTO_UPDATES_DNF:-/usr/bin/dnf}"
 
 log() {
 	local message="$1"
@@ -17,7 +18,7 @@ installed_origins() {
 		cat "${NMSPRIME_AUTO_UPDATES_ORIGINS}"
 		return
 	fi
-	dnf -q repoquery --installed --qf '%{name}|%{from_repo}\n'
+	"$DNF" -q repoquery --installed --qf '%{name}|%{from_repo}\n'
 }
 
 write_runtime_conf() {
@@ -42,6 +43,110 @@ write_runtime_conf() {
 	fi
 }
 
+version_core() {
+	local version="${1#*:}"
+	version="${version%%-*}"
+	printf '%s\n' "$version"
+}
+
+same_patch_line() {
+	local installed available i1 i2 i3 a1 a2
+	installed="$(version_core "$1")"
+	available="$(version_core "$2")"
+	IFS='.' read -r i1 i2 i3 _ <<<"${installed}"
+	IFS='.' read -r a1 a2 _ <<<"${available}"
+	if [[ -n "${i3:-}" ]]; then
+		[[ "${i1}" == "${a1}" && "${i2}" == "${a2}" ]]
+	else
+		[[ "${i1}" == "${a1}" ]]
+	fi
+}
+
+is_nmsprime_package() {
+	local name="$1"
+	local origin_name origin_repo
+	[[ "${name}" == nmsprime-* ]] && return 0
+	while IFS='|' read -r origin_name origin_repo; do
+		[[ "${origin_name}" == "${name}" ]] || continue
+		case "${origin_repo}" in
+			nmsprime-os|nmsprime-prime) return 0 ;;
+		esac
+	done < <(installed_origins)
+	return 1
+}
+
+tagged_repos() {
+	if [[ -n "${NMSPRIME_AUTO_UPDATES_UPGRADES:-}" ]]; then
+		return
+	fi
+	python3 - "$DNF" <<'PY'
+import os
+import sys
+import dnf
+
+with dnf.Base() as base:
+    base.read_all_repos()
+    for repo in base.repos.iter_enabled():
+        try:
+            repo.load()
+            path = repo.get_metadata_path("updateinfo")
+        except Exception:
+            path = ""
+        if path:
+            print(repo.id)
+PY
+}
+
+list_upgrades() {
+	if [[ -n "${NMSPRIME_AUTO_UPDATES_UPGRADES:-}" ]]; then
+		cat "${NMSPRIME_AUTO_UPDATES_UPGRADES}"
+		return
+	fi
+
+	local tagged name version repoid installed
+	tagged="$(tagged_repos || true)"
+	while IFS='|' read -r name version repoid; do
+		[[ -z "${name}" ]] && continue
+		installed="$(rpm -q --qf '%{VERSION}' "${name}" 2>/dev/null || true)"
+		[[ -z "${installed}" ]] && continue
+		if printf '%s\n' "${tagged}" | grep -qx "${repoid}"; then
+			printf '%s|%s|%s|%s|tagged\n' "${name}" "${installed}" "${version}" "${repoid}"
+		else
+			printf '%s|%s|%s|%s|untagged\n' "${name}" "${installed}" "${version}" "${repoid}"
+		fi
+	done < <("$DNF" -q repoquery --upgrades --qf '%{name}|%{version}|%{repoid}\n')
+}
+
+apply_untagged_patches() {
+	local name installed available repoid kind
+	local best_name best_version
+	declare -A best=()
+
+	while IFS='|' read -r name installed available repoid kind; do
+		[[ -z "${name}" ]] && continue
+		[[ "${kind}" == "untagged" ]] || continue
+		is_nmsprime_package "${name}" && continue
+		same_patch_line "${installed}" "${available}" || continue
+		if [[ -z "${best[${name}]:-}" ]] || printf '%s\n%s\n' "${best[${name}]}" "${available}" | sort -V | tail -1 | grep -qx "${available}"; then
+			best["${name}"]="${available}"
+		fi
+	done < <(list_upgrades)
+
+	local packages=()
+	for best_name in "${!best[@]}"; do
+		best_version="${best[${best_name}]}"
+		packages+=("${best_name}-${best_version}")
+		log "applying untagged patch ${best_name}-${best_version}"
+	done
+
+	if [[ "${#packages[@]}" -eq 0 ]]; then
+		log "no untagged patches to apply"
+		return 0
+	fi
+
+	"$DNF" -y upgrade "${packages[@]}"
+}
+
 runtime_conf="$(mktemp)"
 trap 'rm -f "${runtime_conf}"' EXIT
 write_runtime_conf "${runtime_conf}"
@@ -52,3 +157,10 @@ if ! "$DNF_AUTOMATIC" "${runtime_conf}"; then
 	exit 1
 fi
 log "official security update run finished"
+
+log "starting untagged patch update run"
+if ! apply_untagged_patches; then
+	log "untagged patch update run failed; will retry on the next run"
+	exit 1
+fi
+log "untagged patch update run finished"

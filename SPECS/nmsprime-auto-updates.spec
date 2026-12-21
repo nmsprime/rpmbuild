@@ -47,4 +47,5 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 
 %changelog
 * Mon Dec 21 2026 Ole Ernst <ole.ernst@nmsprime.com> - 0.1.0-1
+- Apply same-major.minor patches from untagged repos
 - Initial RPM release
