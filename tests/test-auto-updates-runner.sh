@@ -72,12 +72,24 @@ test_official_security_updates_are_applied() {
 
 test_nmsprime_packages_are_not_updated() {
 	setup_stub
-	run_runner >/dev/null
+	cat > "${STUBDIR}/origins" << 'EOF'
+prometheus|nmsprime-os
+icinga2|nmsprime-os
+nmsprime-base|nmsprime-os
+php|remi-modular
+EOF
+	NMSPRIME_AUTO_UPDATES_ORIGINS="${STUBDIR}/origins" run_runner >/dev/null
 	[[ -f "${STUB_LOG}.conf" ]] || fail "runner did not give dnf-automatic a config"
 	grep -Eq '^upgrade_type[[:space:]]*=[[:space:]]*security$' "${STUB_LOG}.conf" \
 		|| fail "untagged nmsprime-os and nmsprime-prime updates were not left out"
-	grep -Eq '^excludepkgs[[:space:]]*=[[:space:]]*nmsprime-\*$' "${STUB_LOG}.conf" \
+	grep -E '^excludepkgs[[:space:]]*=' "${STUB_LOG}.conf" | grep -q 'nmsprime-\*' \
 		|| fail "nmsprime-* packages were not excluded"
+	grep -E '^excludepkgs[[:space:]]*=' "${STUB_LOG}.conf" | grep -q 'prometheus' \
+		|| fail "packages installed from nmsprime-os were not excluded"
+	grep -E '^excludepkgs[[:space:]]*=' "${STUB_LOG}.conf" | grep -q 'icinga2' \
+		|| fail "packages installed from nmsprime-os were not excluded"
+	grep -E '^excludepkgs[[:space:]]*=' "${STUB_LOG}.conf" | grep -q 'php' \
+		&& fail "packages from other repos were excluded"
 	pass "nmsprime packages are not updated"
 	teardown_stub
 }

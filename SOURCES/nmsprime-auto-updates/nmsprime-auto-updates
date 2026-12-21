@@ -12,8 +12,42 @@ log() {
 	fi
 }
 
+installed_origins() {
+	if [[ -n "${NMSPRIME_AUTO_UPDATES_ORIGINS:-}" ]]; then
+		cat "${NMSPRIME_AUTO_UPDATES_ORIGINS}"
+		return
+	fi
+	dnf -q repoquery --installed --qf '%{name}|%{from_repo}\n'
+}
+
+write_runtime_conf() {
+	local runtime_conf="$1"
+	local excludes="nmsprime-*"
+	local name repo
+
+	cp "${CONF}" "${runtime_conf}"
+	while IFS='|' read -r name repo; do
+		[[ -z "${name}" ]] && continue
+		case "${repo}" in
+			nmsprime-os|nmsprime-prime)
+				excludes="${excludes} ${name}"
+				;;
+		esac
+	done < <(installed_origins)
+
+	if grep -Eq '^excludepkgs[[:space:]]*=' "${runtime_conf}"; then
+		sed -i "s/^excludepkgs[[:space:]]*=.*/excludepkgs = ${excludes}/" "${runtime_conf}"
+	else
+		printf '\n[base]\nexcludepkgs = %s\n' "${excludes}" >> "${runtime_conf}"
+	fi
+}
+
+runtime_conf="$(mktemp)"
+trap 'rm -f "${runtime_conf}"' EXIT
+write_runtime_conf "${runtime_conf}"
+
 log "starting official security update run"
-if ! "$DNF_AUTOMATIC" "$CONF"; then
+if ! "$DNF_AUTOMATIC" "${runtime_conf}"; then
 	log "official security update run failed; will retry on the next run"
 	exit 1
 fi

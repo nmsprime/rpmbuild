@@ -7,6 +7,7 @@ Group: Applications/Communications
 License: Custom
 BuildArch: noarch
 URL: https://www.nmsprime.com
+Source0: nmsprime-auto-updates
 Requires: dnf-automatic
 Requires: systemd
 
@@ -16,7 +17,7 @@ package enables the policy immediately.
 
 %prep
 rm -rf %{name}
-cp -a %{_sourcedir}/%{name} %{name}
+cp -a %{SOURCE0} %{name}
 
 %install
 cd %{name}
