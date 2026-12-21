@@ -1,6 +1,6 @@
 Name: nmsprime-auto-updates
 Version: 0.1.0
-Release: 3
+Release: 4
 Summary: Automatic security and untagged patch updates for NMS Prime Rocky 9 VMs
 
 Group: Applications/Communications
@@ -28,16 +28,19 @@ install -Dm755 nmsprime-auto-updates %{buildroot}%{_libexecdir}/nmsprime-auto-up
 install -Dm644 automatic.conf %{buildroot}%{_sysconfdir}/nmsprime-auto-updates/automatic.conf
 install -Dm644 nmsprime-auto-updates.service %{buildroot}%{_unitdir}/nmsprime-auto-updates.service
 install -Dm644 nmsprime-auto-updates.timer %{buildroot}%{_unitdir}/nmsprime-auto-updates.timer
+install -Dm644 nmsprime-auto-updates-reboot.service %{buildroot}%{_unitdir}/nmsprime-auto-updates-reboot.service
+install -Dm644 nmsprime-auto-updates-reboot.timer %{buildroot}%{_unitdir}/nmsprime-auto-updates-reboot.timer
 install -Dm644 needrestart.conf %{buildroot}%{_sysconfdir}/needrestart/conf.d/nmsprime-auto-updates.conf
+install -d %{buildroot}%{_sharedstatedir}/nmsprime-auto-updates
 
 %post
 systemctl daemon-reload >/dev/null 2>&1 || :
 systemctl disable --now dnf-automatic.timer dnf-automatic-install.timer dnf-automatic-download.timer dnf-automatic-notifyonly.timer >/dev/null 2>&1 || :
-systemctl enable --now nmsprime-auto-updates.timer >/dev/null 2>&1 || :
+systemctl enable --now nmsprime-auto-updates.timer nmsprime-auto-updates-reboot.timer >/dev/null 2>&1 || :
 
 %preun
 if [ $1 -eq 0 ]; then
-	systemctl disable --now nmsprime-auto-updates.timer >/dev/null 2>&1 || :
+	systemctl disable --now nmsprime-auto-updates.timer nmsprime-auto-updates-reboot.timer >/dev/null 2>&1 || :
 fi
 
 %postun
@@ -48,9 +51,15 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 %config(noreplace) %{_sysconfdir}/nmsprime-auto-updates/automatic.conf
 %{_unitdir}/nmsprime-auto-updates.service
 %{_unitdir}/nmsprime-auto-updates.timer
+%{_unitdir}/nmsprime-auto-updates-reboot.service
+%{_unitdir}/nmsprime-auto-updates-reboot.timer
+%dir %{_sharedstatedir}/nmsprime-auto-updates
 %config(noreplace) %{_sysconfdir}/needrestart/conf.d/nmsprime-auto-updates.conf
 
 %changelog
+* Mon Dec 21 2026 Ole Ernst <ole.ernst@nmsprime.com> - 0.1.0-4
+- Reboot at night when a kernel update or skipped restart still requires it
+
 * Mon Dec 21 2026 Ole Ernst <ole.ernst@nmsprime.com> - 0.1.0-3
 - Restart affected services automatically after updates
 

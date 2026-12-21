@@ -1,0 +1,11 @@
+[Unit]
+Description=NMS Prime automatic night reboot timer
+
+[Timer]
+OnCalendar=*-*-* 05:50:00 Europe/Berlin
+RandomizedDelaySec=20m
+Persistent=false
+Unit=nmsprime-auto-updates-reboot.service
+
+[Install]
+WantedBy=timers.target

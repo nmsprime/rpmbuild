@@ -5,6 +5,8 @@ CONF="${NMSPRIME_AUTO_UPDATES_CONF:-/etc/nmsprime-auto-updates/automatic.conf}"
 DNF_AUTOMATIC="${NMSPRIME_AUTO_UPDATES_DNF_AUTOMATIC:-/usr/bin/dnf-automatic}"
 DNF="${NMSPRIME_AUTO_UPDATES_DNF:-/usr/bin/dnf}"
 NEEDRESTART="${NMSPRIME_AUTO_UPDATES_NEEDRESTART:-/usr/sbin/needrestart}"
+REBOOT="${NMSPRIME_AUTO_UPDATES_REBOOT:-/usr/sbin/reboot}"
+STATE="${NMSPRIME_AUTO_UPDATES_STATE:-/var/lib/nmsprime-auto-updates}"
 
 log() {
 	local message="$1"
@@ -153,6 +155,110 @@ apply_untagged_patches() {
 	"$DNF" -y upgrade "${packages[@]}"
 }
 
+now_berlin() {
+	if [[ -n "${NMSPRIME_AUTO_UPDATES_NOW:-}" ]]; then
+		printf '%s\n' "${NMSPRIME_AUTO_UPDATES_NOW}"
+		return
+	fi
+	TZ=Europe/Berlin date '+%Y-%m-%d %H:%M'
+}
+
+current_boot_id() {
+	if [[ -n "${NMSPRIME_AUTO_UPDATES_BOOT_ID:-}" ]]; then
+		printf '%s\n' "${NMSPRIME_AUTO_UPDATES_BOOT_ID}"
+		return
+	fi
+	cat /proc/sys/kernel/random/boot_id
+}
+
+in_reboot_window() {
+	local now hour_minute
+	now="$(now_berlin)"
+	hour_minute="${now##* }"
+	[[ "${hour_minute}" > "05:49" && "${hour_minute}" < "06:11" ]]
+}
+
+inspect_restart_state() {
+	"$NEEDRESTART" -b -r l || true
+}
+
+kernel_needs_reboot() {
+	local inspection="$1"
+	printf '%s\n' "${inspection}" | grep -Eq '^NEEDRESTART-KSTA:[[:space:]]*[23]$'
+}
+
+is_getty_or_user_session() {
+	case "$1" in
+		getty@*|user@*) return 0 ;;
+	esac
+	return 1
+}
+
+skipped_system_service() {
+	local inspection="$1"
+	local svc
+	while IFS= read -r svc; do
+		svc="${svc#NEEDRESTART-SVC: }"
+		[[ -z "${svc}" ]] && continue
+		is_getty_or_user_session "${svc}" && continue
+		return 0
+	done < <(printf '%s\n' "${inspection}" | grep '^NEEDRESTART-SVC:' || true)
+	return 1
+}
+
+reboot_flag_path() {
+	printf '%s\n' "${STATE}/reboot-required"
+}
+
+scheduled_reboot_this_boot() {
+	local flag boot_id
+	flag="$(reboot_flag_path)"
+	[[ -f "${flag}" ]] || return 1
+	boot_id="$(awk -F= '/^boot_id=/{print $2}' "${flag}")"
+	[[ "${boot_id}" == "$(current_boot_id)" ]]
+}
+
+write_reboot_flag() {
+	local reason="$1"
+	mkdir -p "${STATE}"
+	cat > "$(reboot_flag_path)" << EOF
+boot_id=$(current_boot_id)
+reason=${reason}
+EOF
+}
+
+clear_reboot_flag() {
+	rm -f "$(reboot_flag_path)"
+}
+
+schedule_or_reboot() {
+	local reason="$1"
+	write_reboot_flag "${reason}"
+	if in_reboot_window; then
+		log "rebooting in the 05:50-06:10 Europe/Berlin window"
+		clear_reboot_flag
+		"$REBOOT"
+		return
+	fi
+	log "reboot scheduled for the next 05:50 Europe/Berlin window"
+}
+
+reboot_if_due() {
+	local inspection
+	inspection="$(inspect_restart_state)"
+	if scheduled_reboot_this_boot || kernel_needs_reboot "${inspection}" || skipped_system_service "${inspection}"; then
+		schedule_or_reboot "reboot-if-due"
+		return
+	fi
+	clear_reboot_flag
+	log "no night reboot is due"
+}
+
+if [[ "${1:-}" == "--reboot-if-due" ]]; then
+	reboot_if_due
+	exit 0
+fi
+
 runtime_conf="$(mktemp)"
 trap 'rm -f "${runtime_conf}"' EXIT
 write_runtime_conf "${runtime_conf}"
@@ -172,8 +278,23 @@ fi
 log "untagged patch update run finished"
 
 log "starting automatic service restart"
+restart_failed=0
 if ! "$NEEDRESTART" -r a; then
 	log "automatic service restart failed"
-	exit 1
+	restart_failed=1
+else
+	log "automatic service restart finished"
 fi
-log "automatic service restart finished"
+
+inspection="$(inspect_restart_state)"
+if [[ "${restart_failed}" -eq 1 ]]; then
+	schedule_or_reboot "restart-failed"
+elif kernel_needs_reboot "${inspection}"; then
+	schedule_or_reboot "kernel"
+elif skipped_system_service "${inspection}"; then
+	schedule_or_reboot "skipped-system-service"
+elif scheduled_reboot_this_boot; then
+	schedule_or_reboot "pending"
+else
+	clear_reboot_flag
+fi
