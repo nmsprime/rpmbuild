@@ -17,7 +17,7 @@ pass() {
 cd "${ROOT}"
 rpmbuild -ba "${SPEC}" >/tmp/nmsprime-auto-updates-rpmbuild.log
 
-RPM="$(find "${ROOT}/RPMS" -name 'nmsprime-auto-updates-0.1.0-*.rpm' | head -1)"
+RPM="$(find "${ROOT}/RPMS" -name 'nmsprime-auto-updates-0.1.0-2*.rpm' | head -1)"
 [[ -n "${RPM}" && -f "${RPM}" ]] || fail "nmsprime-auto-updates 0.1.0 RPM was not built"
 
 name_version="$(rpm -qp --qf '%{NAME} %{VERSION}' "${RPM}")"

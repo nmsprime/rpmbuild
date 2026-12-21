@@ -75,25 +75,34 @@ is_nmsprime_package() {
 	return 1
 }
 
-tagged_repos() {
-	if [[ -n "${NMSPRIME_AUTO_UPDATES_UPGRADES:-}" ]]; then
+is_official_repo() {
+	case "$1" in
+		baseos|appstream|crb|extras|epel) return 0 ;;
+	esac
+	return 1
+}
+
+repo_kind() {
+	local repoid="$1"
+	if is_official_repo "${repoid}"; then
+		printf 'tagged\n'
 		return
 	fi
-	python3 - "$DNF" <<'PY'
-import os
+	python3 - "${repoid}" <<'PY'
 import sys
 import dnf
 
-with dnf.Base() as base:
-    base.read_all_repos()
-    for repo in base.repos.iter_enabled():
-        try:
-            repo.load()
-            path = repo.get_metadata_path("updateinfo")
-        except Exception:
-            path = ""
-        if path:
-            print(repo.id)
+repoid = sys.argv[1]
+try:
+    with dnf.Base() as base:
+        base.read_all_repos()
+        repo = base.repos[repoid]
+        repo.load()
+        path = repo.get_metadata_path("updateinfo")
+except Exception:
+    print("unknown")
+    raise SystemExit(0)
+print("tagged" if path else "untagged")
 PY
 }
 
@@ -103,17 +112,13 @@ list_upgrades() {
 		return
 	fi
 
-	local tagged name version repoid installed
-	tagged="$(tagged_repos || true)"
+	local name version repoid installed kind
 	while IFS='|' read -r name version repoid; do
 		[[ -z "${name}" ]] && continue
 		installed="$(rpm -q --qf '%{VERSION}' "${name}" 2>/dev/null || true)"
 		[[ -z "${installed}" ]] && continue
-		if printf '%s\n' "${tagged}" | grep -qx "${repoid}"; then
-			printf '%s|%s|%s|%s|tagged\n' "${name}" "${installed}" "${version}" "${repoid}"
-		else
-			printf '%s|%s|%s|%s|untagged\n' "${name}" "${installed}" "${version}" "${repoid}"
-		fi
+		kind="$(repo_kind "${repoid}")"
+		printf '%s|%s|%s|%s|%s\n' "${name}" "${installed}" "${version}" "${repoid}" "${kind}"
 	done < <("$DNF" -q repoquery --upgrades --qf '%{name}|%{version}|%{repoid}\n')
 }
 

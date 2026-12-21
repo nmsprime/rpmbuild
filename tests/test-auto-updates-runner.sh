@@ -196,16 +196,19 @@ test_helper_leaves_nmsprime_packages_untouched() {
 	cat > "${STUBDIR}/origins" << 'EOF'
 prometheus|nmsprime-os
 nmsprime-base|nmsprime-os
+custom-tool|nmsprime-prime
 php|remi-modular
 EOF
 	cat > "${STUBDIR}/upgrades" << 'EOF'
 prometheus|2.55.0|2.55.1|nmsprime-os|untagged
 nmsprime-base|4.0.0|4.0.1|nmsprime-os|untagged
+custom-tool|1.0.0|1.0.1|nmsprime-prime|untagged
 php|8.5.11|8.5.14|remi-modular|untagged
 EOF
 	NMSPRIME_AUTO_UPDATES_ORIGINS="${STUBDIR}/origins" run_runner >/dev/null
 	grep -q 'prometheus' "${STUBDIR}/applied" && fail "nmsprime-os package was updated"
 	grep -q 'nmsprime-base' "${STUBDIR}/applied" && fail "nmsprime-* package was updated"
+	grep -q 'custom-tool' "${STUBDIR}/applied" && fail "nmsprime-prime package was updated"
 	grep -qx 'php-8.5.14' "${STUBDIR}/applied" || fail "allowed untagged patch was not applied"
 	pass "helper leaves nmsprime packages untouched"
 	teardown_stub

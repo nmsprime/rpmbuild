@@ -1,19 +1,21 @@
 Name: nmsprime-auto-updates
 Version: 0.1.0
-Release: 1
-Summary: Automatic security updates for NMS Prime Rocky 9 VMs
+Release: 2
+Summary: Automatic security and untagged patch updates for NMS Prime Rocky 9 VMs
 
 Group: Applications/Communications
 License: Custom
 BuildArch: noarch
 URL: https://www.nmsprime.com
 Source0: nmsprime-auto-updates
+Requires: dnf
 Requires: dnf-automatic
+Requires: python3
 Requires: systemd
 
 %description
-Installs tagged security updates on a two-hour timer. Installing this
-package enables the policy immediately.
+Installs tagged security updates and same-line untagged patches on a
+two-hour timer. Installing this package enables the policy immediately.
 
 %prep
 rm -rf %{name}
@@ -46,6 +48,8 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 %{_unitdir}/nmsprime-auto-updates.timer
 
 %changelog
-* Mon Dec 21 2026 Ole Ernst <ole.ernst@nmsprime.com> - 0.1.0-1
+* Mon Dec 21 2026 Ole Ernst <ole.ernst@nmsprime.com> - 0.1.0-2
 - Apply same-major.minor patches from untagged repos
+
+* Mon Dec 21 2026 Ole Ernst <ole.ernst@nmsprime.com> - 0.1.0-1
 - Initial RPM release
