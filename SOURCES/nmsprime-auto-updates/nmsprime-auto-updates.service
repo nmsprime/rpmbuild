@@ -1,0 +1,12 @@
+[Unit]
+Description=NMS Prime automatic security updates
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=2
+IOSchedulingPriority=7
+SyslogIdentifier=nmsprime-auto-updates
+ExecStart=/usr/libexec/nmsprime-auto-updates

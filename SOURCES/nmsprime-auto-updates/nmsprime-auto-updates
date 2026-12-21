@@ -1,0 +1,20 @@
+#!/bin/bash
+set -euo pipefail
+
+CONF="${NMSPRIME_AUTO_UPDATES_CONF:-/etc/nmsprime-auto-updates/automatic.conf}"
+DNF_AUTOMATIC="${NMSPRIME_AUTO_UPDATES_DNF_AUTOMATIC:-/usr/bin/dnf-automatic}"
+
+log() {
+	local message="$1"
+	printf '%s\n' "$message"
+	if command -v logger >/dev/null 2>&1; then
+		logger -t nmsprime-auto-updates -- "$message"
+	fi
+}
+
+log "starting official security update run"
+if ! "$DNF_AUTOMATIC" "$CONF"; then
+	log "official security update run failed; will retry on the next run"
+	exit 1
+fi
+log "official security update run finished"
