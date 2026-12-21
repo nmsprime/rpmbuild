@@ -4,6 +4,7 @@ set -euo pipefail
 CONF="${NMSPRIME_AUTO_UPDATES_CONF:-/etc/nmsprime-auto-updates/automatic.conf}"
 DNF_AUTOMATIC="${NMSPRIME_AUTO_UPDATES_DNF_AUTOMATIC:-/usr/bin/dnf-automatic}"
 DNF="${NMSPRIME_AUTO_UPDATES_DNF:-/usr/bin/dnf}"
+NEEDRESTART="${NMSPRIME_AUTO_UPDATES_NEEDRESTART:-/usr/sbin/needrestart}"
 
 log() {
 	local message="$1"
@@ -169,3 +170,10 @@ if ! apply_untagged_patches; then
 	exit 1
 fi
 log "untagged patch update run finished"
+
+log "starting automatic service restart"
+if ! "$NEEDRESTART" -b -r a; then
+	log "automatic service restart failed"
+	exit 1
+fi
+log "automatic service restart finished"

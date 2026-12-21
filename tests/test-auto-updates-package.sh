@@ -17,7 +17,7 @@ pass() {
 cd "${ROOT}"
 rpmbuild -ba "${SPEC}" >/tmp/nmsprime-auto-updates-rpmbuild.log
 
-RPM="$(find "${ROOT}/RPMS" -name 'nmsprime-auto-updates-0.1.0-2*.rpm' | head -1)"
+RPM="$(find "${ROOT}/RPMS" -name 'nmsprime-auto-updates-0.1.0-3*.rpm' | head -1)"
 [[ -n "${RPM}" && -f "${RPM}" ]] || fail "nmsprime-auto-updates 0.1.0 RPM was not built"
 
 name_version="$(rpm -qp --qf '%{NAME} %{VERSION}' "${RPM}")"
@@ -28,6 +28,8 @@ pass "package is named nmsprime-auto-updates 0.1.0"
 requires="$(rpm -qpR "${RPM}")"
 printf '%s\n' "${requires}" | grep -q '^dnf-automatic' \
 	|| fail "package does not require dnf-automatic"
+printf '%s\n' "${requires}" | grep -q '^needrestart' \
+	|| fail "package does not require needrestart"
 printf '%s\n' "${requires}" | grep -q 'nmsprime-base' \
 	&& fail "package depends on nmsprime-base"
 pass "install stays explicit and does not depend on nmsprime-base"
@@ -37,6 +39,8 @@ printf '%s\n' "${files}" | grep -q '/usr/libexec/nmsprime-auto-updates' \
 	|| fail "RPM does not ship the runner"
 printf '%s\n' "${files}" | grep -q 'nmsprime-auto-updates.timer' \
 	|| fail "RPM does not ship the timer"
+printf '%s\n' "${files}" | grep -q '/etc/needrestart/conf.d/nmsprime-auto-updates.conf' \
+	|| fail "RPM does not ship the needrestart drop-in"
 pass "RPM ships the runner and timer"
 
 timer="$(rpm2cpio "${RPM}" | cpio -i --quiet --to-stdout ./usr/lib/systemd/system/nmsprime-auto-updates.timer 2>/dev/null || true)"

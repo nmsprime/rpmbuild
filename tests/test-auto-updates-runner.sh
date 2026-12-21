@@ -67,6 +67,13 @@ printf '%s\n' "\$*" > "${REBOOT_LOG}"
 exit 0
 EOF
 	chmod +x "${STUBDIR}/reboot"
+	: > "${STUBDIR}/needrestart.log"
+	cat > "${STUBDIR}/needrestart" << EOF
+#!/bin/bash
+printf '%s\n' "\$*" > "${STUBDIR}/needrestart.log"
+exit 0
+EOF
+	chmod +x "${STUBDIR}/needrestart"
 }
 
 teardown_stub() {
@@ -79,6 +86,7 @@ run_runner() {
 	NMSPRIME_AUTO_UPDATES_DNF="${STUBDIR}/dnf" \
 	NMSPRIME_AUTO_UPDATES_UPGRADES="${STUBDIR}/upgrades" \
 	NMSPRIME_AUTO_UPDATES_REBOOT="${STUBDIR}/reboot" \
+	NMSPRIME_AUTO_UPDATES_NEEDRESTART="${STUBDIR}/needrestart" \
 	STUB_DNF_AUTOMATIC_FAIL="${STUB_DNF_AUTOMATIC_FAIL:-0}" \
 	"${RUNNER}"
 }
@@ -237,6 +245,20 @@ EOF
 	teardown_stub
 }
 
+test_successful_restart_does_not_reboot() {
+	setup_stub
+	cat > "${STUBDIR}/upgrades" << 'EOF'
+php|8.5.11|8.5.14|remi-modular|untagged
+EOF
+	run_runner >/dev/null
+	[[ -s "${STUBDIR}/needrestart.log" ]] || fail "affected services were not restarted"
+	grep -q -- '-r a\|-ra\|automatic' "${STUBDIR}/needrestart.log" \
+		|| fail "needrestart was not run in automatic mode"
+	[[ ! -f "${REBOOT_LOG}" ]] || fail "successful service restart scheduled a reboot"
+	pass "successful service restart leaves the VM running"
+	teardown_stub
+}
+
 test_official_security_updates_are_applied
 test_nmsprime_packages_are_not_updated
 test_noop_run_exits_cleanly
@@ -246,3 +268,4 @@ test_untagged_same_major_minor_patches_are_applied
 test_major_or_minor_jumps_are_skipped
 test_helper_leaves_nmsprime_packages_untouched
 test_official_and_helper_updates_do_not_overlap
+test_successful_restart_does_not_reboot

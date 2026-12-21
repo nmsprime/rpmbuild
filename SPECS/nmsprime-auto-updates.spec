@@ -1,6 +1,6 @@
 Name: nmsprime-auto-updates
 Version: 0.1.0
-Release: 2
+Release: 3
 Summary: Automatic security and untagged patch updates for NMS Prime Rocky 9 VMs
 
 Group: Applications/Communications
@@ -11,6 +11,7 @@ Source0: nmsprime-auto-updates
 Requires: dnf
 Requires: dnf-automatic
 Requires: python3
+Requires: needrestart
 Requires: systemd
 
 %description
@@ -27,6 +28,7 @@ install -Dm755 nmsprime-auto-updates %{buildroot}%{_libexecdir}/nmsprime-auto-up
 install -Dm644 automatic.conf %{buildroot}%{_sysconfdir}/nmsprime-auto-updates/automatic.conf
 install -Dm644 nmsprime-auto-updates.service %{buildroot}%{_unitdir}/nmsprime-auto-updates.service
 install -Dm644 nmsprime-auto-updates.timer %{buildroot}%{_unitdir}/nmsprime-auto-updates.timer
+install -Dm644 needrestart.conf %{buildroot}%{_sysconfdir}/needrestart/conf.d/nmsprime-auto-updates.conf
 
 %post
 systemctl daemon-reload >/dev/null 2>&1 || :
@@ -46,8 +48,12 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 %config(noreplace) %{_sysconfdir}/nmsprime-auto-updates/automatic.conf
 %{_unitdir}/nmsprime-auto-updates.service
 %{_unitdir}/nmsprime-auto-updates.timer
+%config(noreplace) %{_sysconfdir}/needrestart/conf.d/nmsprime-auto-updates.conf
 
 %changelog
+* Mon Dec 21 2026 Ole Ernst <ole.ernst@nmsprime.com> - 0.1.0-3
+- Restart affected services automatically after updates
+
 * Mon Dec 21 2026 Ole Ernst <ole.ernst@nmsprime.com> - 0.1.0-2
 - Apply same-major.minor patches from untagged repos
 
