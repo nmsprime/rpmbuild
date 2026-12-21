@@ -252,8 +252,10 @@ php|8.5.11|8.5.14|remi-modular|untagged
 EOF
 	run_runner >/dev/null
 	[[ -s "${STUBDIR}/needrestart.log" ]] || fail "affected services were not restarted"
-	grep -q -- '-r a\|-ra\|automatic' "${STUBDIR}/needrestart.log" \
+	grep -q -- '-r a' "${STUBDIR}/needrestart.log" \
 		|| fail "needrestart was not run in automatic mode"
+	grep -q -- '-b' "${STUBDIR}/needrestart.log" \
+		&& fail "needrestart batch mode lists services without restarting them"
 	[[ ! -f "${REBOOT_LOG}" ]] || fail "successful service restart scheduled a reboot"
 	pass "successful service restart leaves the VM running"
 	teardown_stub

@@ -172,7 +172,7 @@ fi
 log "untagged patch update run finished"
 
 log "starting automatic service restart"
-if ! "$NEEDRESTART" -b -r a; then
+if ! "$NEEDRESTART" -r a; then
 	log "automatic service restart failed"
 	exit 1
 fi
