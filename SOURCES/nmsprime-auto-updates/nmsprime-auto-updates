@@ -278,17 +278,13 @@ fi
 log "untagged patch update run finished"
 
 log "starting automatic service restart"
-restart_failed=0
-if ! "$NEEDRESTART" -r a; then
-	log "automatic service restart failed"
-	restart_failed=1
-else
-	log "automatic service restart finished"
-fi
+"$NEEDRESTART" -r a || log "automatic service restart failed"
+"$NEEDRESTART" -r a || log "automatic service restart retry failed"
+log "automatic service restart finished"
 
-inspection="$(inspect_restart_state)"
-if [[ "${restart_failed}" -eq 1 ]]; then
-	schedule_or_reboot "restart-failed"
+if ! inspection="$("$NEEDRESTART" -b -r l)"; then
+	log "restart inspection failed"
+	schedule_or_reboot "inspect-failed"
 elif kernel_needs_reboot "${inspection}"; then
 	schedule_or_reboot "kernel"
 elif skipped_system_service "${inspection}"; then

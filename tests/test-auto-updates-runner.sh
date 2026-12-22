@@ -76,6 +76,10 @@ if [[ "\${STUB_NEEDRESTART_FAIL:-0}" == "1" && "\$*" == *"-r a"* && "\$*" != *"-
 	echo "stub needrestart failed" >&2
 	exit 1
 fi
+if [[ "\${STUB_NEEDRESTART_INSPECT_FAIL:-0}" == "1" && "\$*" == *"-b"* ]]; then
+	echo "stub needrestart inspect failed" >&2
+	exit 1
+fi
 if [[ -n "\${STUB_NEEDRESTART_OUTPUT:-}" ]]; then
 	printf '%s\n' "\${STUB_NEEDRESTART_OUTPUT}"
 else
@@ -110,6 +114,7 @@ run_runner() {
 	NMSPRIME_AUTO_UPDATES_BOOT_ID="${NMSPRIME_AUTO_UPDATES_BOOT_ID:-test-boot}" \
 	STUB_DNF_AUTOMATIC_FAIL="${STUB_DNF_AUTOMATIC_FAIL:-0}" \
 	STUB_NEEDRESTART_FAIL="${STUB_NEEDRESTART_FAIL:-0}" \
+	STUB_NEEDRESTART_INSPECT_FAIL="${STUB_NEEDRESTART_INSPECT_FAIL:-0}" \
 	STUB_NEEDRESTART_KSTA="${STUB_NEEDRESTART_KSTA:-1}" \
 	STUB_NEEDRESTART_SVC="${STUB_NEEDRESTART_SVC:-}" \
 	STUB_NEEDRESTART_SESS="${STUB_NEEDRESTART_SESS:-}" \
@@ -165,6 +170,8 @@ test_noop_run_exits_cleanly() {
 	set -e
 	[[ "$status" -eq 0 ]] || fail "no-op run exited ${status}"
 	[[ -n "$output" ]] || fail "no-op run produced no log"
+	grep -q -- '-r a' "${STUBDIR}/needrestart.log" \
+		|| fail "no-op run did not restart stale services"
 	pass "a run with nothing to install exits cleanly"
 	teardown_stub
 }
@@ -286,6 +293,17 @@ EOF
 	teardown_stub
 }
 
+test_automatic_restart_is_retried_once() {
+	setup_stub
+	run_runner >/dev/null
+	local restart_attempts
+	restart_attempts="$(grep -- '-r a' "${STUBDIR}/needrestart.log" | grep -vc -- '-b' || true)"
+	[[ "${restart_attempts}" -eq 2 ]] \
+		|| fail "automatic needrestart ran ${restart_attempts} times, expected 2"
+	pass "automatic service restart is retried once"
+	teardown_stub
+}
+
 test_newer_kernel_during_day_schedules_night_reboot() {
 	setup_stub
 	local output
@@ -305,17 +323,40 @@ test_newer_kernel_in_window_reboots() {
 	teardown_stub
 }
 
-test_failed_restart_schedules_night_reboot() {
+test_needrestart_exit_zero_does_not_hide_leftover_service() {
+	setup_stub
+	local output
+	output="$(STUB_NEEDRESTART_SVC='NetworkManager.service' run_runner)"
+	[[ ! -f "${REBOOT_LOG}" ]] || fail "leftover stale service rebooted immediately during the day"
+	printf '%s\n' "$output" | grep -Eqi '05:50|reboot' \
+		|| fail "needrestart exit 0 hid a leftover stale service"
+	pass "needrestart exit 0 does not hide a leftover stale service"
+	teardown_stub
+}
+
+test_failed_restart_inspection_schedules_night_reboot() {
+	setup_stub
+	local output
+	output="$(STUB_NEEDRESTART_INSPECT_FAIL=1 run_runner)"
+	[[ ! -f "${REBOOT_LOG}" ]] || fail "failed restart inspection rebooted immediately during the day"
+	printf '%s\n' "$output" | grep -Eqi '05:50|reboot' \
+		|| fail "failed restart inspection did not schedule the night reboot"
+	pass "failed restart inspection schedules the night reboot"
+	teardown_stub
+}
+
+test_needrestart_failure_without_leftover_service_does_not_reboot() {
 	setup_stub
 	local output status
 	set +e
 	output="$(STUB_NEEDRESTART_FAIL=1 run_runner)"
 	status=$?
 	set -e
-	[[ ! -f "${REBOOT_LOG}" ]] || fail "failed service restart rebooted immediately during the day"
-	printf '%s\n' "$output" | grep -Eqi '05:50|reboot' \
-		|| fail "failed service restart did not schedule the night reboot"
-	pass "failed needed service restart schedules the night reboot"
+	[[ "$status" -eq 0 ]] || fail "needrestart failure without leftover service exited ${status}"
+	[[ ! -f "${REBOOT_LOG}" ]] || fail "needrestart failure without leftover service rebooted the VM"
+	printf '%s\n' "$output" | grep -Eqi 'reboot scheduled|05:50' \
+		&& fail "needrestart exit code scheduled a reboot without a leftover stale service"
+	pass "needrestart failure without leftover service does not schedule a reboot"
 	teardown_stub
 }
 
@@ -368,9 +409,9 @@ test_failed_update_skips_reboot_even_if_kernel_is_newer() {
 
 test_scheduled_reboot_survives_a_later_clean_run() {
 	setup_stub
-	STUB_NEEDRESTART_FAIL=1 run_runner >/dev/null
-	[[ -f "${STUBDIR}/state/reboot-required" ]] || fail "failed restart did not record the night reboot"
-	run_runner >/dev/null
+	STUB_NEEDRESTART_SVC='NetworkManager.service' run_runner >/dev/null
+	[[ -f "${STUBDIR}/state/reboot-required" ]] || fail "leftover stale service did not record the night reboot"
+	STUB_NEEDRESTART_SVC= run_runner >/dev/null
 	[[ -f "${STUBDIR}/state/reboot-required" ]] || fail "later clean run cancelled the scheduled night reboot"
 	[[ ! -f "${REBOOT_LOG}" ]] || fail "later daytime run rebooted immediately"
 	pass "scheduled night reboot survives a later clean daytime run"
@@ -410,9 +451,12 @@ test_major_or_minor_jumps_are_skipped
 test_helper_leaves_nmsprime_packages_untouched
 test_official_and_helper_updates_do_not_overlap
 test_successful_restart_does_not_reboot
+test_automatic_restart_is_retried_once
 test_newer_kernel_during_day_schedules_night_reboot
 test_newer_kernel_in_window_reboots
-test_failed_restart_schedules_night_reboot
+test_needrestart_exit_zero_does_not_hide_leftover_service
+test_failed_restart_inspection_schedules_night_reboot
+test_needrestart_failure_without_leftover_service_does_not_reboot
 test_skipped_system_service_schedules_night_reboot
 test_stale_getty_or_session_does_not_schedule_reboot
 test_missed_reboot_window_waits_until_next_night
