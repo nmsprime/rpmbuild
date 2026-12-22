@@ -82,6 +82,13 @@ if [[ "\${1:-}" == "repoquery" ]]; then
 		cat "${STUBDIR}/upgrades"
 		exit 0
 	fi
+	if printf '%s\n' "\$*" | grep -q -- '--installed'; then
+		printf 'installed\n' >> "${STUBDIR}/repoquery-installed.count"
+		if [[ -f "${STUBDIR}/origins" ]]; then
+			cat "${STUBDIR}/origins"
+		fi
+		exit 0
+	fi
 	exit 0
 fi
 if printf '%s\n' "\$*" | grep -q 'upgrade'; then
@@ -405,6 +412,30 @@ EOF
 	grep -q 'telegraf' "${STUBDIR}/applied" && fail "Telegraf minor jump was applied"
 	grep -q 'timescaledb' "${STUBDIR}/applied" && fail "Timescale minor jump was applied"
 	pass "major or minor jumps from untagged repos are skipped"
+	teardown_stub
+}
+
+test_scan_reuses_installed_origin_query() {
+	setup_stub
+	cat > "${STUBDIR}/origins" << 'EOF'
+prometheus|nmsprime-os
+php|remi-modular
+grafana|grafana
+EOF
+	cat > "${STUBDIR}/upgrades" << 'EOF'
+prometheus|2.55.0|2.55.1|nmsprime-os|untagged
+php|8.5.11|8.5.14|remi-modular|untagged
+grafana|12.3.2|12.3.11|grafana|untagged
+EOF
+	run_runner >/dev/null
+	local origin_queries
+	origin_queries="$(wc -l < "${STUBDIR}/repoquery-installed.count" | tr -d ' ')"
+	[[ "${origin_queries}" -le 2 ]] \
+		|| fail "installed origin query ran ${origin_queries} times"
+	grep -q 'prometheus' "${STUBDIR}/applied" && fail "nmsprime-os package was updated"
+	grep -qx 'php-8.5.14' "${STUBDIR}/applied" || fail "allowed untagged patch was not applied"
+	grep -qx 'grafana-12.3.11' "${STUBDIR}/applied" || fail "allowed untagged patch was not applied"
+	pass "scan reuses the installed origin query"
 	teardown_stub
 }
 
@@ -1145,6 +1176,7 @@ test_failed_update_is_logged_and_retried_later
 test_run_is_logged
 test_untagged_same_major_minor_patches_are_applied
 test_major_or_minor_jumps_are_skipped
+test_scan_reuses_installed_origin_query
 test_helper_leaves_nmsprime_packages_untouched
 test_official_and_helper_updates_do_not_overlap
 test_successful_restart_does_not_reboot

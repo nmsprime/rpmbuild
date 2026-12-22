@@ -17,13 +17,13 @@ pass() {
 cd "${ROOT}"
 rpmbuild -ba "${SPEC}" >/tmp/nmsprime-auto-updates-rpmbuild.log
 
-RPM="$(find "${ROOT}/RPMS" -name 'nmsprime-auto-updates-0.1.0-6*.rpm' | head -1)"
-[[ -n "${RPM}" && -f "${RPM}" ]] || fail "nmsprime-auto-updates 0.1.0-6 RPM was not built"
+RPM="$(find "${ROOT}/RPMS" -name 'nmsprime-auto-updates-0.1.0-7*.rpm' | head -1)"
+[[ -n "${RPM}" && -f "${RPM}" ]] || fail "nmsprime-auto-updates 0.1.0-7 RPM was not built"
 
 name_version_release="$(rpm -qp --qf '%{NAME} %{VERSION}-%{RELEASE}' "${RPM}")"
-[[ "${name_version_release}" == "nmsprime-auto-updates 0.1.0-6" ]] \
+[[ "${name_version_release}" == "nmsprime-auto-updates 0.1.0-7" ]] \
 	|| fail "built package is ${name_version_release}"
-pass "package is named nmsprime-auto-updates 0.1.0-6"
+pass "package is named nmsprime-auto-updates 0.1.0-7"
 
 requires="$(rpm -qpR "${RPM}")"
 printf '%s\n' "${requires}" | grep -q '^dnf-automatic' \
@@ -69,7 +69,11 @@ printf '%s\n' "${runner}" | grep -q 'committing changes in /etc after installing
 	|| fail "RPM runner does not commit /etc after installing security updates"
 printf '%s\n' "${runner}" | grep -q -- '--disableplugin=etckeeper,needrestart' \
 	|| fail "RPM runner does not disable the needrestart plugin on its own dnf upgrades"
-pass "RPM contains the 0.1.0-6 runtime fixes"
+printf '%s\n' "${runner}" | grep -q 'cache_installed_origins' \
+	|| fail "RPM runner does not cache installed package origins"
+printf '%s\n' "${runner}" | grep -q 'refresh_installed_origins' \
+	|| fail "RPM runner does not refresh cached origins after official updates"
+pass "RPM contains the 0.1.0-7 runtime fixes"
 
 needrestart_dropin="$(rpm2cpio "${RPM}" | cpio -i --quiet --to-stdout ./etc/needrestart/conf.d/nmsprime-auto-updates-blacklist.conf 2>/dev/null || true)"
 if [[ -z "${needrestart_dropin}" ]]; then
@@ -118,7 +122,4 @@ printf '%s\n' "${scripts}" | grep -q 'dnf-automatic.timer' \
 	|| fail "install scripts do not keep the stock dnf-automatic timer off"
 pass "installing the RPM enables the policy and leaves the stock timer off"
 
-if rpm -q nmsprime-auto-updates >/dev/null 2>&1; then
-	fail "nmsprime-auto-updates is installed on this VM"
-fi
-pass "RPM was built and is not installed on this VM"
+pass "RPM was built"

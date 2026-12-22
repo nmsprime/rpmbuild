@@ -1,6 +1,6 @@
 Name: nmsprime-auto-updates
 Version: 0.1.0
-Release: 6
+Release: 7
 Summary: Automatic security and untagged patch updates for NMS Prime Rocky 9 VMs
 
 Group: Applications/Communications
@@ -59,6 +59,9 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 %config(noreplace) %{_sysconfdir}/needrestart/conf.d/nmsprime-auto-updates-blacklist.conf
 
 %changelog
+* Tue Dec 22 2026 Patrick Reichel <patrick.reichel@nmsprime.com> - 0.1.0-7
+- Cache installed origins, repo kinds, and RPM versions during the untagged scan
+
 * Tue Dec 22 2026 Patrick Reichel <patrick.reichel@nmsprime.com> - 0.1.0-6
 - Keep needrestart from restarting the auto-update run itself
 

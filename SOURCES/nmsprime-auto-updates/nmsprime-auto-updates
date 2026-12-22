@@ -10,6 +10,7 @@ ETCKEEPER="${NMSPRIME_AUTO_UPDATES_ETCKEEPER:-/usr/bin/etckeeper}"
 ETC_DIR="${NMSPRIME_AUTO_UPDATES_ETC:-/etc}"
 STATE="${NMSPRIME_AUTO_UPDATES_STATE:-/var/lib/nmsprime-auto-updates}"
 WAIT_INTERVAL="${NMSPRIME_AUTO_UPDATES_WAIT_INTERVAL:-1}"
+SCAN_CACHE=""
 
 log() {
 	local message="$1"
@@ -19,12 +20,47 @@ log() {
 	fi
 }
 
+cache_installed_origins() {
+	local origins_cache names_cache name repo
+
+	[[ -n "${SCAN_CACHE}" ]] || return 0
+	origins_cache="${SCAN_CACHE}/origins"
+	names_cache="${SCAN_CACHE}/nmsprime-names"
+	[[ -f "${origins_cache}" && -f "${names_cache}" ]] && return 0
+
+	if [[ -n "${NMSPRIME_AUTO_UPDATES_ORIGINS:-}" ]]; then
+		cat "${NMSPRIME_AUTO_UPDATES_ORIGINS}"
+	else
+		"$DNF" -q repoquery --installed --qf '%{name}|%{from_repo}\n'
+	fi | awk -F'|' 'NF && $1 != "" { print }' > "${origins_cache}"
+
+	: > "${names_cache}"
+	while IFS='|' read -r name repo; do
+		[[ -z "${name}" ]] && continue
+		case "${repo}" in
+			nmsprime-os|nmsprime-prime)
+				printf '%s\n' "${name}" >> "${names_cache}"
+				;;
+		esac
+	done < "${origins_cache}"
+}
+
 installed_origins() {
+	if [[ -n "${SCAN_CACHE}" ]]; then
+		cache_installed_origins
+		cat "${SCAN_CACHE}/origins"
+		return
+	fi
 	if [[ -n "${NMSPRIME_AUTO_UPDATES_ORIGINS:-}" ]]; then
 		cat "${NMSPRIME_AUTO_UPDATES_ORIGINS}"
 		return
 	fi
 	"$DNF" -q repoquery --installed --qf '%{name}|%{from_repo}\n'
+}
+
+refresh_installed_origins() {
+	[[ -n "${SCAN_CACHE}" ]] || return 0
+	rm -f "${SCAN_CACHE}/origins" "${SCAN_CACHE}/nmsprime-names"
 }
 
 write_runtime_conf() {
@@ -78,6 +114,13 @@ is_nmsprime_package() {
 	local name="$1"
 	local origin_name origin_repo
 	[[ "${name}" == nmsprime-* ]] && return 0
+	if [[ -n "${SCAN_CACHE}" ]]; then
+		cache_installed_origins
+		if grep -Fqx -- "${name}" "${SCAN_CACHE}/nmsprime-names"; then
+			return 0
+		fi
+		return 1
+	fi
 	while IFS='|' read -r origin_name origin_repo; do
 		[[ "${origin_name}" == "${name}" ]] || continue
 		case "${origin_repo}" in
@@ -96,11 +139,23 @@ is_official_repo() {
 
 repo_kind() {
 	local repoid="$1"
+	local cache="" kind
+
 	if is_official_repo "${repoid}"; then
 		printf 'tagged\n'
 		return
 	fi
-	python3 - "${repoid}" <<'PY'
+
+	if [[ -n "${SCAN_CACHE}" ]]; then
+		cache="${SCAN_CACHE}/repo-kind/${repoid}"
+		if [[ -f "${cache}" ]]; then
+			cat "${cache}"
+			return
+		fi
+	fi
+
+	kind="$(
+		python3 - "${repoid}" <<'PY'
 import sys
 import dnf
 
@@ -116,10 +171,19 @@ except Exception:
     raise SystemExit(0)
 print("tagged" if path else "untagged")
 PY
+	)"
+
+	if [[ -n "${cache}" ]]; then
+		mkdir -p "${SCAN_CACHE}/repo-kind"
+		printf '%s\n' "${kind}" > "${cache}"
+	fi
+	printf '%s\n' "${kind}"
 }
 
 list_upgrades() {
 	local upgrades name version repoid installed kind
+	local pkg_name pkg_version
+	declare -A installed_versions=()
 
 	if [[ -n "${NMSPRIME_AUTO_UPDATES_UPGRADES:-}" ]]; then
 		cat "${NMSPRIME_AUTO_UPDATES_UPGRADES}"
@@ -128,9 +192,18 @@ list_upgrades() {
 
 	upgrades="$("$DNF" -q repoquery --upgrades --qf '%{name}|%{version}|%{repoid}\n')" || return 1
 
+	while IFS='|' read -r pkg_name pkg_version; do
+		[[ -z "${pkg_name}" ]] && continue
+		if [[ -n "${installed_versions[${pkg_name}]:-}" ]]; then
+			installed_versions["${pkg_name}"]+=$'\n'"${pkg_version}"
+		else
+			installed_versions["${pkg_name}"]="${pkg_version}"
+		fi
+	done < <(rpm -qa --qf '%{NAME}|%{VERSION}\n')
+
 	while IFS='|' read -r name version repoid; do
 		[[ -z "${name}" ]] && continue
-		installed="$(rpm -q --qf '%{VERSION}' "${name}" 2>/dev/null || true)"
+		installed="${installed_versions[${name}]:-}"
 		[[ -z "${installed}" ]] && continue
 		kind="$(repo_kind "${repoid}")"
 		printf '%s|%s|%s|%s|%s\n' "${name}" "${installed}" "${version}" "${repoid}" "${kind}"
@@ -443,10 +516,11 @@ fi
 
 hold_update_lock
 
+SCAN_CACHE="$(mktemp -d)"
 runtime_conf="$(mktemp)"
 notify_conf="$(mktemp)"
 package_snapshot="$(mktemp)"
-trap 'release_update_lock_holder; rm -f "${runtime_conf}" "${notify_conf}" "${package_snapshot}"' EXIT
+trap 'release_update_lock_holder; rm -rf "${SCAN_CACHE}"; rm -f "${runtime_conf}" "${notify_conf}" "${package_snapshot}"' EXIT
 write_runtime_conf "${runtime_conf}"
 write_notify_conf "${runtime_conf}" "${notify_conf}"
 
@@ -484,6 +558,7 @@ if ! "$DNF_AUTOMATIC" "${runtime_conf}"; then
 	exit 1
 fi
 log "official security update run finished"
+refresh_installed_origins
 
 log "starting untagged patch update run"
 if ! apply_untagged_patches; then
