@@ -1,6 +1,6 @@
 Name: nmsprime-auto-updates
 Version: 0.1.0
-Release: 4
+Release: 5
 Summary: Automatic security and untagged patch updates for NMS Prime Rocky 9 VMs
 
 Group: Applications/Communications
@@ -57,6 +57,9 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 %config(noreplace) %{_sysconfdir}/needrestart/conf.d/nmsprime-auto-updates.conf
 
 %changelog
+* Tue Dec 22 2026 Patrick Reichel <patrick.reichel@nmsprime.com> - 0.1.0-5
+- Ship runtime fixes: odd-hour updates, leftover-service reboot, 05:50 retry, update-lock wait, and etckeeper commits
+
 * Mon Dec 21 2026 Ole Ernst <ole.ernst@nmsprime.com> - 0.1.0-4
 - Reboot at night when a kernel update or skipped restart still requires it
 
