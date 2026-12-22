@@ -23,6 +23,29 @@ setup_stub() {
 #!/bin/bash
 set -euo pipefail
 conf="\${1:-}"
+printf '%s\n' "\$*" >> "${STUB_LOG}.args"
+notify=0
+if printf '%s\n' "\$*" | grep -q -- '--no-installupdates'; then
+	notify=1
+fi
+if [[ -n "\$conf" && -f "\$conf" ]] && grep -Eq '^apply_updates[[:space:]]*=[[:space:]]*no$' "\$conf"; then
+	notify=1
+fi
+if [[ "\$notify" == "1" ]]; then
+	printf '%s\n' "\$*" > "${STUB_LOG}.preflight.args"
+	if [[ -n "\$conf" && -f "\$conf" ]]; then
+		cp "\$conf" "${STUB_LOG}.preflight.conf"
+	fi
+	if [[ "\${STUB_DNF_AUTOMATIC_PREFLIGHT_FAIL:-0}" == "1" || "\${STUB_DNF_AUTOMATIC_FAIL:-0}" == "1" ]]; then
+		echo "stub dnf-automatic preflight failed" >&2
+		exit 1
+	fi
+	if [[ "\${STUB_OFFICIAL_UPDATES:-0}" == "1" ]]; then
+		printf '%s\n' "The following updates are available on 'test-host':"
+		printf '%s\n' "Transaction Summary"
+	fi
+	exit 0
+fi
 printf '%s\n' "\$*" > "${STUB_LOG}.args"
 if [[ -n "\$conf" && -f "\$conf" ]]; then
 	cp "\$conf" "${STUB_LOG}.conf"
@@ -30,6 +53,12 @@ fi
 if [[ "\${STUB_DNF_AUTOMATIC_FAIL:-0}" == "1" ]]; then
 	echo "stub dnf-automatic failed" >&2
 	exit 1
+fi
+if [[ "\${STUB_OFFICIAL_UPDATES:-0}" == "1" ]]; then
+	printf '%s\n' "0:openssl-3.0.7-28.el9_4.x86_64" > "${STUBDIR}/packagelist"
+	if [[ "\${STUB_ETCKEEPER_DIRTY_AFTER_UPDATE:-0}" == "1" ]]; then
+		: > "${STUBDIR}/etckeeper.dirty"
+	fi
 fi
 exit 0
 EOF
@@ -46,6 +75,10 @@ if [[ "\${1:-}" == "-q" ]]; then
 fi
 if [[ "\${1:-}" == "repoquery" ]]; then
 	if printf '%s\n' "\$*" | grep -q -- '--upgrades'; then
+		if [[ "\${STUB_DNF_REPOQUERY_FAIL:-0}" == "1" ]]; then
+			echo "stub dnf repoquery failed" >&2
+			exit 1
+		fi
 		cat "${STUBDIR}/upgrades"
 		exit 0
 	fi
@@ -56,6 +89,14 @@ if printf '%s\n' "\$*" | grep -q 'upgrade'; then
 		[[ "\$arg" == -* || "\$arg" == "upgrade" || "\$arg" == "-q" ]] && continue
 		printf '%s\n' "\$arg" >> "${STUBDIR}/applied"
 	done
+	if [[ "\${STUB_DNF_UPGRADE_FAIL:-0}" == "1" ]]; then
+		echo "stub dnf upgrade failed" >&2
+		exit 1
+	fi
+	printf '%s\n' "0:php-8.5.14-1.el9.remi.x86_64" > "${STUBDIR}/packagelist"
+	if [[ "\${STUB_ETCKEEPER_DIRTY_AFTER_UPDATE:-0}" == "1" ]]; then
+		: > "${STUBDIR}/etckeeper.dirty"
+	fi
 	exit 0
 fi
 exit 0
@@ -99,23 +140,107 @@ fi
 exit 0
 EOF
 	chmod +x "${STUBDIR}/needrestart"
+	mkdir -p "${STUBDIR}/etc"
+	: > "${STUBDIR}/etckeeper.log"
+	printf '%s\n' "0:openssl-3.0.7-27.el9_4.x86_64" > "${STUBDIR}/packagelist"
+	cat > "${STUBDIR}/etckeeper" << EOF
+#!/bin/bash
+set -euo pipefail
+printf '%s\n' "\$*" >> "${STUBDIR}/etckeeper.log"
+cmd=""
+args=()
+while [[ \$# -gt 0 ]]; do
+	case "\$1" in
+		-d)
+			shift 2
+			;;
+		*)
+			if [[ -z "\$cmd" ]]; then
+				cmd="\$1"
+			else
+				args+=("\$1")
+			fi
+			shift
+			;;
+	esac
+done
+case "\$cmd" in
+	unclean)
+		[[ -f "${STUBDIR}/etckeeper.dirty" ]]
+		;;
+	list-installed)
+		cat "${STUBDIR}/packagelist"
+		;;
+	commit)
+		if [[ "\${STUB_ETCKEEPER_COMMIT_FAIL:-0}" == "1" ]]; then
+			echo "stub etckeeper commit failed" >&2
+			exit 1
+		fi
+		if [[ "\${STUB_ETCKEEPER_PRE_COMMIT_FAIL:-0}" == "1" && ! -f "${STUBDIR}/etckeeper.precommitted" ]]; then
+			echo "stub etckeeper pre-commit failed" >&2
+			exit 1
+		fi
+		if [[ "\${STUB_ETCKEEPER_POST_COMMIT_FAIL:-0}" == "1" && -f "${STUBDIR}/etckeeper.precommitted" ]]; then
+			echo "stub etckeeper post-commit failed" >&2
+			exit 1
+		fi
+		{
+			printf 'COMMIT\n'
+			if [[ "\${args[0]:-}" == "--stdin" ]]; then
+				cat
+			else
+				printf '%s\n' "\${args[*]:-}"
+			fi
+			printf 'END\n'
+		} >> "${STUBDIR}/etckeeper.commits"
+		: > "${STUBDIR}/etckeeper.precommitted"
+		rm -f "${STUBDIR}/etckeeper.dirty"
+		;;
+	init)
+		echo "stub etckeeper init is forbidden" >&2
+		exit 1
+		;;
+	*)
+		exit 0
+		;;
+esac
+EOF
+	chmod +x "${STUBDIR}/etckeeper"
 }
 
 teardown_stub() {
 	rm -rf "${STUBDIR}"
 }
 
+init_stub_etckeeper() {
+	mkdir -p "${STUBDIR}/etc/.git"
+}
+
+dirty_stub_etckeeper() {
+	: > "${STUBDIR}/etckeeper.dirty"
+}
+
 run_runner() {
 	NMSPRIME_AUTO_UPDATES_CONF="${CONF}" \
 	NMSPRIME_AUTO_UPDATES_DNF_AUTOMATIC="${STUBDIR}/dnf-automatic" \
 	NMSPRIME_AUTO_UPDATES_DNF="${STUBDIR}/dnf" \
-	NMSPRIME_AUTO_UPDATES_UPGRADES="${STUBDIR}/upgrades" \
+	NMSPRIME_AUTO_UPDATES_UPGRADES="${NMSPRIME_AUTO_UPDATES_UPGRADES-${STUBDIR}/upgrades}" \
 	NMSPRIME_AUTO_UPDATES_REBOOT="${STUBDIR}/reboot" \
 	NMSPRIME_AUTO_UPDATES_NEEDRESTART="${STUBDIR}/needrestart" \
+	NMSPRIME_AUTO_UPDATES_ETCKEEPER="${NMSPRIME_AUTO_UPDATES_ETCKEEPER:-${STUBDIR}/etckeeper}" \
+	NMSPRIME_AUTO_UPDATES_ETC="${NMSPRIME_AUTO_UPDATES_ETC:-${STUBDIR}/etc}" \
 	NMSPRIME_AUTO_UPDATES_STATE="${STUBDIR}/state" \
 	NMSPRIME_AUTO_UPDATES_NOW="${NMSPRIME_AUTO_UPDATES_NOW:-2026-12-21 14:00}" \
 	NMSPRIME_AUTO_UPDATES_BOOT_ID="${NMSPRIME_AUTO_UPDATES_BOOT_ID:-test-boot}" \
 	STUB_DNF_AUTOMATIC_FAIL="${STUB_DNF_AUTOMATIC_FAIL:-0}" \
+	STUB_DNF_AUTOMATIC_PREFLIGHT_FAIL="${STUB_DNF_AUTOMATIC_PREFLIGHT_FAIL:-0}" \
+	STUB_DNF_UPGRADE_FAIL="${STUB_DNF_UPGRADE_FAIL:-0}" \
+	STUB_DNF_REPOQUERY_FAIL="${STUB_DNF_REPOQUERY_FAIL:-0}" \
+	STUB_OFFICIAL_UPDATES="${STUB_OFFICIAL_UPDATES:-0}" \
+	STUB_ETCKEEPER_DIRTY_AFTER_UPDATE="${STUB_ETCKEEPER_DIRTY_AFTER_UPDATE:-0}" \
+	STUB_ETCKEEPER_COMMIT_FAIL="${STUB_ETCKEEPER_COMMIT_FAIL:-0}" \
+	STUB_ETCKEEPER_PRE_COMMIT_FAIL="${STUB_ETCKEEPER_PRE_COMMIT_FAIL:-0}" \
+	STUB_ETCKEEPER_POST_COMMIT_FAIL="${STUB_ETCKEEPER_POST_COMMIT_FAIL:-0}" \
 	STUB_NEEDRESTART_FAIL="${STUB_NEEDRESTART_FAIL:-0}" \
 	STUB_NEEDRESTART_INSPECT_FAIL="${STUB_NEEDRESTART_INSPECT_FAIL:-0}" \
 	STUB_NEEDRESTART_KSTA="${STUB_NEEDRESTART_KSTA:-1}" \
@@ -280,6 +405,9 @@ test_official_and_helper_updates_do_not_overlap() {
 	setup_stub
 	cat > "${STUBDIR}/dnf-automatic" << EOF
 #!/bin/bash
+if printf '%s\n' "\$*" | grep -q -- '--no-installupdates'; then
+	exit 0
+fi
 printf 'dnf-automatic start\n' >> "${STUBDIR}/order"
 sleep 0.2
 printf 'dnf-automatic end\n' >> "${STUBDIR}/order"
@@ -542,6 +670,191 @@ test_reboot_if_due_inspect_failure_reboots_when_already_scheduled() {
 	teardown_stub
 }
 
+test_real_update_commits_dirty_etc_before_install() {
+	setup_stub
+	init_stub_etckeeper
+	dirty_stub_etckeeper
+	STUB_OFFICIAL_UPDATES=1 run_runner >/dev/null
+	[[ -f "${STUBDIR}/etckeeper.commits" ]] || fail "dirty /etc was not committed before security updates"
+	grep -q 'saving uncommitted changes in /etc before installing security updates' "${STUBDIR}/etckeeper.commits" \
+		|| fail "pre-update commit did not use the speaking auto-update message"
+	pass "real update commits dirty /etc before installing security updates"
+	teardown_stub
+}
+
+test_noop_run_skips_etckeeper_commits() {
+	setup_stub
+	init_stub_etckeeper
+	dirty_stub_etckeeper
+	run_runner >/dev/null
+	[[ ! -f "${STUBDIR}/etckeeper.commits" ]] || fail "no-op run committed /etc"
+	pass "no-op run skips etckeeper commits"
+	teardown_stub
+}
+
+test_successful_update_commits_dirty_etc_with_package_changes() {
+	setup_stub
+	init_stub_etckeeper
+	dirty_stub_etckeeper
+	STUB_OFFICIAL_UPDATES=1 STUB_ETCKEEPER_DIRTY_AFTER_UPDATE=1 run_runner >/dev/null
+	[[ -f "${STUBDIR}/etckeeper.commits" ]] || fail "successful update did not commit /etc"
+	grep -q 'committing changes in /etc after installing security updates' "${STUBDIR}/etckeeper.commits" \
+		|| fail "post-update commit did not use the speaking auto-update message"
+	grep -q 'Package changes:' "${STUBDIR}/etckeeper.commits" \
+		|| fail "post-update commit did not list package changes"
+	grep -q -- '-0:openssl-3.0.7-27.el9_4.x86_64' "${STUBDIR}/etckeeper.commits" \
+		|| fail "post-update commit did not list the old RPM package token"
+	grep -q -- '+0:openssl-3.0.7-28.el9_4.x86_64' "${STUBDIR}/etckeeper.commits" \
+		|| fail "post-update commit did not list the new RPM package token"
+	pass "successful update commits dirty /etc with RPM package changes"
+	teardown_stub
+}
+
+test_clean_etc_skips_post_update_commit() {
+	setup_stub
+	init_stub_etckeeper
+	dirty_stub_etckeeper
+	STUB_OFFICIAL_UPDATES=1 run_runner >/dev/null
+	grep -q 'saving uncommitted changes in /etc before installing security updates' "${STUBDIR}/etckeeper.commits" \
+		|| fail "dirty /etc was not committed before the update"
+	grep -q 'committing changes in /etc after installing security updates' "${STUBDIR}/etckeeper.commits" \
+		&& fail "clean /etc still got a post-update commit"
+	pass "post-update commit is skipped when /etc stayed clean"
+	teardown_stub
+}
+
+test_missing_etckeeper_still_installs_updates() {
+	setup_stub
+	init_stub_etckeeper
+	dirty_stub_etckeeper
+	local output
+	output="$(STUB_OFFICIAL_UPDATES=1 NMSPRIME_AUTO_UPDATES_ETCKEEPER="${STUBDIR}/missing-etckeeper" run_runner)"
+	[[ -f "${STUB_LOG}.conf" ]] || fail "missing etckeeper blocked official security updates"
+	printf '%s\n' "$output" | grep -qi 'etckeeper' \
+		|| fail "missing etckeeper was not logged"
+	[[ ! -f "${STUBDIR}/etckeeper.commits" ]] || fail "missing etckeeper still committed /etc"
+	pass "missing etckeeper is logged and security updates continue"
+	teardown_stub
+}
+
+test_uninitialized_etckeeper_is_not_initialized() {
+	setup_stub
+	dirty_stub_etckeeper
+	local output
+	output="$(STUB_OFFICIAL_UPDATES=1 run_runner)"
+	[[ -f "${STUB_LOG}.conf" ]] || fail "uninitialized etckeeper blocked official security updates"
+	printf '%s\n' "$output" | grep -qi 'etckeeper' \
+		|| fail "uninitialized etckeeper was not logged"
+	[[ ! -d "${STUBDIR}/etc/.git" ]] || fail "uninitialized /etc was initialized"
+	grep -q 'init' "${STUBDIR}/etckeeper.log" && fail "etckeeper init was run"
+	[[ ! -f "${STUBDIR}/etckeeper.commits" ]] || fail "uninitialized etckeeper committed /etc"
+	pass "uninitialized etckeeper is logged and /etc is left uninitialized"
+	teardown_stub
+}
+
+test_failed_pre_commit_still_installs_updates() {
+	setup_stub
+	init_stub_etckeeper
+	dirty_stub_etckeeper
+	local output
+	output="$(STUB_OFFICIAL_UPDATES=1 STUB_ETCKEEPER_PRE_COMMIT_FAIL=1 run_runner)"
+	[[ -f "${STUB_LOG}.conf" ]] || fail "failed pre-update commit blocked official security updates"
+	printf '%s\n' "$output" | grep -qi 'fail' \
+		|| fail "failed pre-update commit was not logged"
+	pass "failed pre-update commit still installs security updates"
+	teardown_stub
+}
+
+test_failed_post_commit_still_restarts_services() {
+	setup_stub
+	init_stub_etckeeper
+	dirty_stub_etckeeper
+	local output
+	output="$(STUB_OFFICIAL_UPDATES=1 STUB_ETCKEEPER_DIRTY_AFTER_UPDATE=1 STUB_ETCKEEPER_POST_COMMIT_FAIL=1 run_runner)"
+	grep -q -- '-r a' "${STUBDIR}/needrestart.log" \
+		|| fail "failed post-update commit skipped service restarts"
+	printf '%s\n' "$output" | grep -qi 'fail' \
+		|| fail "failed post-update commit was not logged"
+	pass "failed post-update commit still restarts services"
+	teardown_stub
+}
+
+test_failed_untagged_preflight_skips_etckeeper_commits() {
+	setup_stub
+	init_stub_etckeeper
+	dirty_stub_etckeeper
+	cat > "${STUBDIR}/upgrades" << 'EOF'
+php|8.5.11|8.5.14|remi-modular|untagged
+EOF
+	local output status
+	set +e
+	output="$(NMSPRIME_AUTO_UPDATES_UPGRADES= STUB_DNF_REPOQUERY_FAIL=1 run_runner)"
+	status=$?
+	set -e
+	[[ "$status" -ne 0 ]] || fail "failed untagged preflight exited 0"
+	printf '%s\n' "$output" | grep -qi 'retry' || fail "failed untagged preflight did not say it would retry"
+	[[ ! -f "${STUB_LOG}.conf" ]] || fail "failed untagged preflight still applied official updates"
+	[[ ! -f "${STUBDIR}/etckeeper.commits" ]] || fail "failed untagged preflight committed /etc"
+	[[ ! -f "${REBOOT_LOG}" ]] || fail "failed untagged preflight rebooted the VM"
+	pass "failed untagged preflight skips etckeeper commits and retries later"
+	teardown_stub
+}
+
+test_failed_preflight_skips_etckeeper_commits() {
+	setup_stub
+	init_stub_etckeeper
+	dirty_stub_etckeeper
+	local output status
+	set +e
+	output="$(STUB_OFFICIAL_UPDATES=1 STUB_DNF_AUTOMATIC_PREFLIGHT_FAIL=1 run_runner)"
+	status=$?
+	set -e
+	[[ "$status" -ne 0 ]] || fail "failed preflight exited 0"
+	printf '%s\n' "$output" | grep -qi 'retry' || fail "failed preflight did not say it would retry"
+	[[ ! -f "${STUB_LOG}.conf" ]] || fail "failed preflight still applied official updates"
+	[[ ! -f "${STUBDIR}/etckeeper.commits" ]] || fail "failed preflight committed /etc"
+	[[ ! -f "${REBOOT_LOG}" ]] || fail "failed preflight rebooted the VM"
+	pass "failed preflight skips etckeeper commits and retries later"
+	teardown_stub
+}
+
+test_partial_update_still_commits_changed_packages() {
+	setup_stub
+	init_stub_etckeeper
+	dirty_stub_etckeeper
+	cat > "${STUBDIR}/upgrades" << 'EOF'
+php|8.5.11|8.5.14|remi-modular|untagged
+EOF
+	local status
+	set +e
+	STUB_OFFICIAL_UPDATES=1 STUB_ETCKEEPER_DIRTY_AFTER_UPDATE=1 STUB_DNF_UPGRADE_FAIL=1 run_runner >/dev/null
+	status=$?
+	set -e
+	[[ "$status" -ne 0 ]] || fail "failed untagged patch step exited 0"
+	grep -q 'committing changes in /etc after installing security updates' "${STUBDIR}/etckeeper.commits" \
+		|| fail "partial update did not save /etc history for packages that changed"
+	pass "partial update still commits changed packages and retries later"
+	teardown_stub
+}
+
+test_auto_update_disables_etckeeper_plugin_for_its_own_package_work() {
+	setup_stub
+	init_stub_etckeeper
+	cat > "${STUBDIR}/upgrades" << 'EOF'
+php|8.5.11|8.5.14|remi-modular|untagged
+EOF
+	STUB_OFFICIAL_UPDATES=1 run_runner >/dev/null
+	[[ -f "${STUB_LOG}.preflight.conf" ]] || fail "official preflight did not run"
+	grep -Eq '^plugins[[:space:]]*=[[:space:]]*0$' "${STUB_LOG}.preflight.conf" \
+		|| fail "official preflight did not disable dnf plugins"
+	grep -Eq '^plugins[[:space:]]*=[[:space:]]*0$' "${STUB_LOG}.conf" \
+		|| fail "official apply did not disable dnf plugins"
+	grep -q -- '--disableplugin=etckeeper' "${STUBDIR}/order" \
+		|| fail "untagged upgrade did not disable the etckeeper plugin"
+	pass "this policy disables etckeeper plugin hooks on its own package operations"
+	teardown_stub
+}
+
 test_official_security_updates_are_applied
 test_nmsprime_packages_are_not_updated
 test_noop_run_exits_cleanly
@@ -572,3 +885,15 @@ test_reboot_if_due_ignores_stale_getty_or_session
 test_reboot_if_due_missed_window_waits_until_next_night
 test_reboot_if_due_inspect_failure_does_not_reboot_when_nothing_is_due
 test_reboot_if_due_inspect_failure_reboots_when_already_scheduled
+test_real_update_commits_dirty_etc_before_install
+test_noop_run_skips_etckeeper_commits
+test_successful_update_commits_dirty_etc_with_package_changes
+test_clean_etc_skips_post_update_commit
+test_missing_etckeeper_still_installs_updates
+test_uninitialized_etckeeper_is_not_initialized
+test_failed_pre_commit_still_installs_updates
+test_failed_post_commit_still_restarts_services
+test_failed_preflight_skips_etckeeper_commits
+test_failed_untagged_preflight_skips_etckeeper_commits
+test_partial_update_still_commits_changed_packages
+test_auto_update_disables_etckeeper_plugin_for_its_own_package_work

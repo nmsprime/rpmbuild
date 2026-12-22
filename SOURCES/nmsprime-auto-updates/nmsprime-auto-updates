@@ -6,6 +6,8 @@ DNF_AUTOMATIC="${NMSPRIME_AUTO_UPDATES_DNF_AUTOMATIC:-/usr/bin/dnf-automatic}"
 DNF="${NMSPRIME_AUTO_UPDATES_DNF:-/usr/bin/dnf}"
 NEEDRESTART="${NMSPRIME_AUTO_UPDATES_NEEDRESTART:-/usr/sbin/needrestart}"
 REBOOT="${NMSPRIME_AUTO_UPDATES_REBOOT:-/usr/sbin/reboot}"
+ETCKEEPER="${NMSPRIME_AUTO_UPDATES_ETCKEEPER:-/usr/bin/etckeeper}"
+ETC_DIR="${NMSPRIME_AUTO_UPDATES_ETC:-/etc}"
 STATE="${NMSPRIME_AUTO_UPDATES_STATE:-/var/lib/nmsprime-auto-updates}"
 
 log() {
@@ -43,6 +45,12 @@ write_runtime_conf() {
 		sed -i "s/^excludepkgs[[:space:]]*=.*/excludepkgs = ${excludes}/" "${runtime_conf}"
 	else
 		printf '\n[base]\nexcludepkgs = %s\n' "${excludes}" >> "${runtime_conf}"
+	fi
+
+	if grep -Eq '^plugins[[:space:]]*=' "${runtime_conf}"; then
+		sed -i 's/^plugins[[:space:]]*=.*/plugins = 0/' "${runtime_conf}"
+	else
+		printf 'plugins = 0\n' >> "${runtime_conf}"
 	fi
 }
 
@@ -110,25 +118,30 @@ PY
 }
 
 list_upgrades() {
+	local upgrades name version repoid installed kind
+
 	if [[ -n "${NMSPRIME_AUTO_UPDATES_UPGRADES:-}" ]]; then
 		cat "${NMSPRIME_AUTO_UPDATES_UPGRADES}"
 		return
 	fi
 
-	local name version repoid installed kind
+	upgrades="$("$DNF" -q repoquery --upgrades --qf '%{name}|%{version}|%{repoid}\n')" || return 1
+
 	while IFS='|' read -r name version repoid; do
 		[[ -z "${name}" ]] && continue
 		installed="$(rpm -q --qf '%{VERSION}' "${name}" 2>/dev/null || true)"
 		[[ -z "${installed}" ]] && continue
 		kind="$(repo_kind "${repoid}")"
 		printf '%s|%s|%s|%s|%s\n' "${name}" "${installed}" "${version}" "${repoid}" "${kind}"
-	done < <("$DNF" -q repoquery --upgrades --qf '%{name}|%{version}|%{repoid}\n')
+	done <<< "${upgrades}"
 }
 
-apply_untagged_patches() {
+collect_untagged_patches() {
 	local name installed available repoid kind
-	local best_name best_version
+	local best_name best_version upgrades
 	declare -A best=()
+
+	upgrades="$(list_upgrades)" || return 1
 
 	while IFS='|' read -r name installed available repoid kind; do
 		[[ -z "${name}" ]] && continue
@@ -138,21 +151,56 @@ apply_untagged_patches() {
 		if [[ -z "${best[${name}]:-}" ]] || printf '%s\n%s\n' "${best[${name}]}" "${available}" | sort -V | tail -1 | grep -qx "${available}"; then
 			best["${name}"]="${available}"
 		fi
-	done < <(list_upgrades)
+	done <<< "${upgrades}"
 
-	local packages=()
 	for best_name in "${!best[@]}"; do
 		best_version="${best[${best_name}]}"
-		packages+=("${best_name}-${best_version}")
-		log "applying untagged patch ${best_name}-${best_version}"
+		printf '%s\n' "${best_name}-${best_version}"
 	done
+}
+
+apply_untagged_patches() {
+	local packages=()
+	local package collected
+
+	collected="$(collect_untagged_patches)" || return 1
+	while IFS= read -r package; do
+		[[ -z "${package}" ]] && continue
+		packages+=("${package}")
+		log "applying untagged patch ${package}"
+	done <<< "${collected}"
 
 	if [[ "${#packages[@]}" -eq 0 ]]; then
 		log "no untagged patches to apply"
 		return 0
 	fi
 
-	"$DNF" -y upgrade "${packages[@]}"
+	"$DNF" -y --disableplugin=etckeeper upgrade "${packages[@]}"
+}
+
+write_notify_conf() {
+	local runtime_conf="$1"
+	local notify_conf="$2"
+
+	cp "${runtime_conf}" "${notify_conf}"
+	sed -i 's/^apply_updates[[:space:]]*=.*/apply_updates = no/' "${notify_conf}"
+	sed -i 's/^download_updates[[:space:]]*=.*/download_updates = no/' "${notify_conf}"
+}
+
+official_updates_pending() {
+	local notify_conf="$1"
+	local output
+
+	if ! output="$("$DNF_AUTOMATIC" "${notify_conf}" --no-installupdates --no-downloadupdates)"; then
+		return 2
+	fi
+	printf '%s\n' "${output}" | grep -Eq 'updates are available|Transaction Summary'
+}
+
+untagged_patches_pending() {
+	local patches
+	patches="$(collect_untagged_patches)" || return 2
+	[[ -n "${patches}" ]]
 }
 
 now_berlin() {
@@ -239,6 +287,65 @@ schedule_or_reboot() {
 	log "reboot scheduled for the next 05:50 Europe/Berlin window"
 }
 
+etckeeper_available() {
+	[[ -x "${ETCKEEPER}" ]] || command -v "${ETCKEEPER}" >/dev/null 2>&1
+}
+
+etckeeper_initialized() {
+	[[ -d "${ETC_DIR}/.git" || -d "${ETC_DIR}/.hg" || -d "${ETC_DIR}/.bzr" || -d "${ETC_DIR}/_darcs" ]]
+}
+
+log_etckeeper_skip() {
+	if ! etckeeper_available; then
+		log "etckeeper is not installed; continuing without /etc commits"
+		return 0
+	fi
+	if ! etckeeper_initialized; then
+		log "etckeeper is installed but /etc is not initialized; continuing without /etc commits"
+		return 0
+	fi
+	return 1
+}
+
+commit_etc_before_updates() {
+	log_etckeeper_skip && return 0
+	if "$ETCKEEPER" unclean -d "${ETC_DIR}"; then
+		"$ETCKEEPER" commit -d "${ETC_DIR}" "saving uncommitted changes in /etc before installing security updates" \
+			|| log "pre-update /etc commit failed; continuing with security updates"
+	fi
+}
+
+snapshot_installed_packages() {
+	local snapshot="$1"
+	if etckeeper_available; then
+		"$ETCKEEPER" list-installed -d "${ETC_DIR}" > "${snapshot}"
+		return
+	fi
+	rpm -qa --qf '%|epoch?{%{epoch}}:{0}|:%{name}-%{version}-%{release}.%{arch}\n' | LC_COLLATE=C sort > "${snapshot}"
+}
+
+commit_etc_after_updates() {
+	local snapshot="$1"
+	local current changes
+
+	etckeeper_available || return 0
+	etckeeper_initialized || return 0
+	"$ETCKEEPER" unclean -d "${ETC_DIR}" || return 0
+
+	current="$(mktemp)"
+	"$ETCKEEPER" list-installed -d "${ETC_DIR}" > "${current}"
+	changes="$(diff -U0 "${snapshot}" "${current}" | tail -n +4 | grep -E '^[-+]' || true)"
+	rm -f "${current}"
+
+	{
+		printf '%s\n' "committing changes in /etc after installing security updates"
+		printf '\n'
+		printf '%s\n' "Package changes:"
+		printf '%s\n' "${changes}"
+	} | "$ETCKEEPER" commit -d "${ETC_DIR}" --stdin \
+		|| log "post-update /etc commit failed; continuing with service restarts"
+}
+
 reboot_if_due() {
 	local inspection
 	"$NEEDRESTART" -r a || log "automatic service restart retry failed"
@@ -263,8 +370,39 @@ if [[ "${1:-}" == "--reboot-if-due" ]]; then
 fi
 
 runtime_conf="$(mktemp)"
-trap 'rm -f "${runtime_conf}"' EXIT
+notify_conf="$(mktemp)"
+package_snapshot="$(mktemp)"
+trap 'rm -f "${runtime_conf}" "${notify_conf}" "${package_snapshot}"' EXIT
 write_runtime_conf "${runtime_conf}"
+write_notify_conf "${runtime_conf}" "${notify_conf}"
+
+log "checking pending official security updates"
+official_pending=0
+if official_updates_pending "${notify_conf}"; then
+	official_pending=1
+else
+	preflight_status=$?
+	if [[ "${preflight_status}" -eq 2 ]]; then
+		log "pending official security update check failed; will retry on the next run"
+		exit 1
+	fi
+fi
+untagged_pending=0
+if untagged_patches_pending; then
+	untagged_pending=1
+else
+	preflight_status=$?
+	if [[ "${preflight_status}" -eq 2 ]]; then
+		log "pending untagged patch check failed; will retry on the next run"
+		exit 1
+	fi
+fi
+will_install=0
+if [[ "${official_pending}" -eq 1 || "${untagged_pending}" -eq 1 ]]; then
+	will_install=1
+	snapshot_installed_packages "${package_snapshot}"
+	commit_etc_before_updates
+fi
 
 log "starting official security update run"
 if ! "$DNF_AUTOMATIC" "${runtime_conf}"; then
@@ -276,9 +414,16 @@ log "official security update run finished"
 log "starting untagged patch update run"
 if ! apply_untagged_patches; then
 	log "untagged patch update run failed; will retry on the next run"
+	if [[ "${will_install}" -eq 1 ]]; then
+		commit_etc_after_updates "${package_snapshot}"
+	fi
 	exit 1
 fi
 log "untagged patch update run finished"
+
+if [[ "${will_install}" -eq 1 ]]; then
+	commit_etc_after_updates "${package_snapshot}"
+fi
 
 log "starting automatic service restart"
 "$NEEDRESTART" -r a || log "automatic service restart failed"
