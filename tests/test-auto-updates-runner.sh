@@ -249,6 +249,35 @@ run_runner() {
 	"${RUNNER}"
 }
 
+run_runner_exec() {
+	NMSPRIME_AUTO_UPDATES_CONF="${CONF}" \
+	NMSPRIME_AUTO_UPDATES_DNF_AUTOMATIC="${STUBDIR}/dnf-automatic" \
+	NMSPRIME_AUTO_UPDATES_DNF="${STUBDIR}/dnf" \
+	NMSPRIME_AUTO_UPDATES_UPGRADES="${NMSPRIME_AUTO_UPDATES_UPGRADES-${STUBDIR}/upgrades}" \
+	NMSPRIME_AUTO_UPDATES_REBOOT="${STUBDIR}/reboot" \
+	NMSPRIME_AUTO_UPDATES_NEEDRESTART="${STUBDIR}/needrestart" \
+	NMSPRIME_AUTO_UPDATES_ETCKEEPER="${NMSPRIME_AUTO_UPDATES_ETCKEEPER:-${STUBDIR}/etckeeper}" \
+	NMSPRIME_AUTO_UPDATES_ETC="${NMSPRIME_AUTO_UPDATES_ETC:-${STUBDIR}/etc}" \
+	NMSPRIME_AUTO_UPDATES_STATE="${STUBDIR}/state" \
+	NMSPRIME_AUTO_UPDATES_NOW="${NMSPRIME_AUTO_UPDATES_NOW:-2026-12-21 14:00}" \
+	NMSPRIME_AUTO_UPDATES_BOOT_ID="${NMSPRIME_AUTO_UPDATES_BOOT_ID:-test-boot}" \
+	STUB_DNF_AUTOMATIC_FAIL="${STUB_DNF_AUTOMATIC_FAIL:-0}" \
+	STUB_DNF_AUTOMATIC_PREFLIGHT_FAIL="${STUB_DNF_AUTOMATIC_PREFLIGHT_FAIL:-0}" \
+	STUB_DNF_UPGRADE_FAIL="${STUB_DNF_UPGRADE_FAIL:-0}" \
+	STUB_DNF_REPOQUERY_FAIL="${STUB_DNF_REPOQUERY_FAIL:-0}" \
+	STUB_OFFICIAL_UPDATES="${STUB_OFFICIAL_UPDATES:-0}" \
+	STUB_ETCKEEPER_DIRTY_AFTER_UPDATE="${STUB_ETCKEEPER_DIRTY_AFTER_UPDATE:-0}" \
+	STUB_ETCKEEPER_COMMIT_FAIL="${STUB_ETCKEEPER_COMMIT_FAIL:-0}" \
+	STUB_ETCKEEPER_PRE_COMMIT_FAIL="${STUB_ETCKEEPER_PRE_COMMIT_FAIL:-0}" \
+	STUB_ETCKEEPER_POST_COMMIT_FAIL="${STUB_ETCKEEPER_POST_COMMIT_FAIL:-0}" \
+	STUB_NEEDRESTART_FAIL="${STUB_NEEDRESTART_FAIL:-0}" \
+	STUB_NEEDRESTART_INSPECT_FAIL="${STUB_NEEDRESTART_INSPECT_FAIL:-0}" \
+	STUB_NEEDRESTART_KSTA="${STUB_NEEDRESTART_KSTA:-1}" \
+	STUB_NEEDRESTART_SVC="${STUB_NEEDRESTART_SVC:-}" \
+	STUB_NEEDRESTART_SESS="${STUB_NEEDRESTART_SESS:-}" \
+	exec "${RUNNER}"
+}
+
 run_reboot_if_due() {
 	NMSPRIME_AUTO_UPDATES_NOW="${NMSPRIME_AUTO_UPDATES_NOW:-2026-12-22 05:55}" \
 	NMSPRIME_AUTO_UPDATES_CONF="${CONF}" \
@@ -259,6 +288,7 @@ run_reboot_if_due() {
 	NMSPRIME_AUTO_UPDATES_NEEDRESTART="${STUBDIR}/needrestart" \
 	NMSPRIME_AUTO_UPDATES_STATE="${STUBDIR}/state" \
 	NMSPRIME_AUTO_UPDATES_BOOT_ID="${NMSPRIME_AUTO_UPDATES_BOOT_ID:-test-boot}" \
+	NMSPRIME_AUTO_UPDATES_WAIT_INTERVAL="${NMSPRIME_AUTO_UPDATES_WAIT_INTERVAL:-1}" \
 	STUB_NEEDRESTART_FAIL="${STUB_NEEDRESTART_FAIL:-0}" \
 	STUB_NEEDRESTART_INSPECT_FAIL="${STUB_NEEDRESTART_INSPECT_FAIL:-0}" \
 	STUB_NEEDRESTART_KSTA="${STUB_NEEDRESTART_KSTA:-1}" \
@@ -837,6 +867,224 @@ EOF
 	teardown_stub
 }
 
+wait_for_file() {
+	local path="$1"
+	local i
+	for i in $(seq 1 50); do
+		[[ -f "${path}" ]] && return 0
+		sleep 0.1
+	done
+	return 1
+}
+
+hold_stub_update() {
+	cat > "${STUBDIR}/dnf-automatic" << EOF
+#!/bin/bash
+set -euo pipefail
+if printf '%s\n' "\$*" | grep -q -- '--no-installupdates'; then
+	exit 0
+fi
+: > "${STUBDIR}/update.started"
+while [[ ! -f "${STUBDIR}/update.release" ]]; do
+	sleep 0.05
+done
+exit 0
+EOF
+	chmod +x "${STUBDIR}/dnf-automatic"
+}
+
+stop_background_runs() {
+	local pid
+	for pid in "$@"; do
+		[[ -n "${pid}" ]] || continue
+		kill "${pid}" 2>/dev/null || true
+		wait "${pid}" 2>/dev/null || true
+	done
+}
+
+wait_for_pid_exit() {
+	local pid="$1"
+	local i
+	for i in $(seq 1 50); do
+		if ! kill -0 "${pid}" 2>/dev/null; then
+			wait "${pid}" 2>/dev/null || true
+			return 0
+		fi
+		sleep 0.1
+	done
+	return 1
+}
+
+test_night_reboot_does_not_start_while_update_is_active() {
+	setup_stub
+	STUB_NEEDRESTART_KSTA=3 run_runner >/dev/null
+	[[ -f "${STUBDIR}/state/reboot-required" ]] || fail "newer kernel did not record the night reboot"
+	hold_stub_update
+
+	NMSPRIME_AUTO_UPDATES_NOW="2026-12-22 05:55" \
+		STUB_NEEDRESTART_KSTA=3 \
+		run_runner_exec >"${STUBDIR}/update.out" 2>&1 &
+	local update_pid=$!
+	wait_for_file "${STUBDIR}/update.started" || {
+		stop_background_runs "${update_pid}"
+		fail "late update run did not start"
+	}
+
+	NMSPRIME_AUTO_UPDATES_NOW="2026-12-22 05:55" \
+		NMSPRIME_AUTO_UPDATES_WAIT_INTERVAL=0.1 \
+		STUB_NEEDRESTART_KSTA=3 \
+		run_reboot_if_due >"${STUBDIR}/reboot.out" 2>&1 &
+	local reboot_pid=$!
+
+	sleep 0.4
+	if [[ -f "${REBOOT_LOG}" ]]; then
+		: > "${STUBDIR}/update.release"
+		stop_background_runs "${update_pid}" "${reboot_pid}"
+		fail "night reboot started while an update run was active"
+	fi
+	if ! kill -0 "${update_pid}" 2>/dev/null; then
+		stop_background_runs "${reboot_pid}"
+		fail "update run exited before the wait could be observed"
+	fi
+
+	: > "${STUBDIR}/update.release"
+	wait "${update_pid}" || true
+	wait "${reboot_pid}" || true
+	pass "night reboot does not start while an update run is active"
+	teardown_stub
+}
+
+test_night_reboot_can_run_in_the_same_window_after_update() {
+	setup_stub
+	STUB_NEEDRESTART_KSTA=3 run_runner >/dev/null
+	[[ -f "${STUBDIR}/state/reboot-required" ]] || fail "newer kernel did not record the night reboot"
+	hold_stub_update
+
+	NMSPRIME_AUTO_UPDATES_NOW="2026-12-22 05:55" \
+		STUB_NEEDRESTART_KSTA=3 \
+		run_runner_exec >"${STUBDIR}/update.out" 2>&1 &
+	local update_pid=$!
+	wait_for_file "${STUBDIR}/update.started" || {
+		stop_background_runs "${update_pid}"
+		fail "update run did not start"
+	}
+
+	NMSPRIME_AUTO_UPDATES_NOW="2026-12-22 05:55" \
+		NMSPRIME_AUTO_UPDATES_WAIT_INTERVAL=0.1 \
+		STUB_NEEDRESTART_KSTA=3 \
+		run_reboot_if_due >"${STUBDIR}/reboot.out" 2>&1 &
+	local reboot_pid=$!
+
+	sleep 0.4
+	if [[ -f "${REBOOT_LOG}" ]]; then
+		: > "${STUBDIR}/update.release"
+		stop_background_runs "${update_pid}" "${reboot_pid}"
+		fail "night reboot started while an update run was active"
+	fi
+
+	: > "${STUBDIR}/update.release"
+	wait "${update_pid}" || true
+	wait "${reboot_pid}" || true
+	[[ -f "${REBOOT_LOG}" ]] || fail "still-needed reboot did not run after the update finished inside 05:50-06:10"
+	pass "still-needed reboot can run in the same window after the update finishes"
+	teardown_stub
+}
+
+test_night_reboot_skips_to_next_night_when_window_ends_during_update() {
+	setup_stub
+	STUB_NEEDRESTART_KSTA=3 run_runner >/dev/null
+	[[ -f "${STUBDIR}/state/reboot-required" ]] || fail "newer kernel did not record the night reboot"
+	hold_stub_update
+	printf '%s\n' "2026-12-22 05:55" > "${STUBDIR}/now"
+
+	NMSPRIME_AUTO_UPDATES_NOW="2026-12-22 05:55" \
+		STUB_NEEDRESTART_KSTA=3 \
+		run_runner_exec >"${STUBDIR}/update.out" 2>&1 &
+	local update_pid=$!
+	wait_for_file "${STUBDIR}/update.started" || {
+		stop_background_runs "${update_pid}"
+		fail "update run did not start"
+	}
+
+	NMSPRIME_AUTO_UPDATES_NOW="${STUBDIR}/now" \
+		NMSPRIME_AUTO_UPDATES_WAIT_INTERVAL=0.1 \
+		STUB_NEEDRESTART_KSTA=3 \
+		run_reboot_if_due >"${STUBDIR}/reboot.out" 2>&1 &
+	local reboot_pid=$!
+
+	sleep 0.4
+	if [[ -f "${REBOOT_LOG}" ]]; then
+		: > "${STUBDIR}/update.release"
+		stop_background_runs "${update_pid}" "${reboot_pid}"
+		fail "night reboot started while an update run was active"
+	fi
+
+	printf '%s\n' "2026-12-22 06:11" > "${STUBDIR}/now"
+	if ! wait_for_pid_exit "${reboot_pid}"; then
+		: > "${STUBDIR}/update.release"
+		stop_background_runs "${update_pid}" "${reboot_pid}"
+		fail "night reboot kept waiting after the 05:50-06:10 window ended"
+	fi
+	if ! kill -0 "${update_pid}" 2>/dev/null; then
+		fail "update run exited before the window-end wait could be observed"
+	fi
+	[[ ! -f "${REBOOT_LOG}" ]] || fail "window that ended during an update rebooted later in the morning"
+	[[ -f "${STUBDIR}/state/reboot-required" ]] || fail "window that ended during an update cancelled the scheduled night reboot"
+	grep -Eqi '05:50|next' "${STUBDIR}/reboot.out" \
+		|| fail "window that ended during an update did not wait until the next 05:50"
+
+	: > "${STUBDIR}/update.release"
+	wait "${update_pid}" || true
+	pass "window that ends during an update waits until the next 05:50"
+	teardown_stub
+}
+
+test_crashed_update_releases_lock_and_does_not_block_reboot() {
+	setup_stub
+	STUB_NEEDRESTART_KSTA=3 run_runner >/dev/null
+	[[ -f "${STUBDIR}/state/reboot-required" ]] || fail "newer kernel did not record the night reboot"
+	hold_stub_update
+
+	NMSPRIME_AUTO_UPDATES_NOW="2026-12-22 05:55" \
+		STUB_NEEDRESTART_KSTA=3 \
+		run_runner_exec >"${STUBDIR}/update.out" 2>&1 &
+	local update_pid=$!
+	wait_for_file "${STUBDIR}/update.started" || {
+		stop_background_runs "${update_pid}"
+		fail "update run did not start"
+	}
+
+	NMSPRIME_AUTO_UPDATES_NOW="2026-12-22 05:55" \
+		NMSPRIME_AUTO_UPDATES_WAIT_INTERVAL=0.1 \
+		STUB_NEEDRESTART_KSTA=3 \
+		run_reboot_if_due >"${STUBDIR}/reboot.out" 2>&1 &
+	local reboot_pid=$!
+
+	sleep 0.4
+	if [[ -f "${REBOOT_LOG}" ]]; then
+		: > "${STUBDIR}/update.release"
+		stop_background_runs "${update_pid}" "${reboot_pid}"
+		fail "night reboot started while an update run was active"
+	fi
+
+	kill -KILL "${update_pid}" 2>/dev/null || true
+	wait "${update_pid}" 2>/dev/null || true
+
+	if ! wait_for_pid_exit "${reboot_pid}"; then
+		pkill -KILL -f "${STUBDIR}/dnf-automatic" 2>/dev/null || true
+		stop_background_runs "${reboot_pid}"
+		fail "crashed update left the night reboot waiting on a leftover lock"
+	fi
+	[[ -f "${REBOOT_LOG}" ]] || fail "crashed update blocked a still-needed reboot in the same window"
+
+	pkill -KILL -f "${STUBDIR}/dnf-automatic" 2>/dev/null || true
+	rm -f "${REBOOT_LOG}"
+	STUB_NEEDRESTART_KSTA=3 run_reboot_if_due >/dev/null
+	[[ -f "${REBOOT_LOG}" ]] || fail "leftover lock file from a dead update blocked a later night reboot"
+	pass "crashed update releases its lock and does not block later nights"
+	teardown_stub
+}
+
 test_auto_update_disables_etckeeper_plugin_for_its_own_package_work() {
 	setup_stub
 	init_stub_etckeeper
@@ -897,3 +1145,7 @@ test_failed_preflight_skips_etckeeper_commits
 test_failed_untagged_preflight_skips_etckeeper_commits
 test_partial_update_still_commits_changed_packages
 test_auto_update_disables_etckeeper_plugin_for_its_own_package_work
+test_night_reboot_does_not_start_while_update_is_active
+test_night_reboot_can_run_in_the_same_window_after_update
+test_night_reboot_skips_to_next_night_when_window_ends_during_update
+test_crashed_update_releases_lock_and_does_not_block_reboot

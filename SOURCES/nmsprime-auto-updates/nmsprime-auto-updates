@@ -9,6 +9,7 @@ REBOOT="${NMSPRIME_AUTO_UPDATES_REBOOT:-/usr/sbin/reboot}"
 ETCKEEPER="${NMSPRIME_AUTO_UPDATES_ETCKEEPER:-/usr/bin/etckeeper}"
 ETC_DIR="${NMSPRIME_AUTO_UPDATES_ETC:-/etc}"
 STATE="${NMSPRIME_AUTO_UPDATES_STATE:-/var/lib/nmsprime-auto-updates}"
+WAIT_INTERVAL="${NMSPRIME_AUTO_UPDATES_WAIT_INTERVAL:-1}"
 
 log() {
 	local message="$1"
@@ -205,6 +206,10 @@ untagged_patches_pending() {
 
 now_berlin() {
 	if [[ -n "${NMSPRIME_AUTO_UPDATES_NOW:-}" ]]; then
+		if [[ -f "${NMSPRIME_AUTO_UPDATES_NOW}" ]]; then
+			cat "${NMSPRIME_AUTO_UPDATES_NOW}"
+			return
+		fi
 		printf '%s\n' "${NMSPRIME_AUTO_UPDATES_NOW}"
 		return
 	fi
@@ -346,8 +351,67 @@ commit_etc_after_updates() {
 		|| log "post-update /etc commit failed; continuing with service restarts"
 }
 
+update_lock_path() {
+	printf '%s\n' "${STATE}/update.lock"
+}
+
+UPDATE_LOCK_HOLDER_PID=""
+
+release_update_lock_holder() {
+	if [[ -n "${UPDATE_LOCK_HOLDER_PID}" ]]; then
+		kill "${UPDATE_LOCK_HOLDER_PID}" 2>/dev/null || true
+		wait "${UPDATE_LOCK_HOLDER_PID}" 2>/dev/null || true
+		UPDATE_LOCK_HOLDER_PID=""
+	fi
+}
+
+hold_update_lock() {
+	local runner_pid i
+	mkdir -p "${STATE}"
+	runner_pid="$$"
+	(
+		exec 9>"$(update_lock_path)"
+		flock -x 9
+		while kill -0 "${runner_pid}" 2>/dev/null; do
+			sleep 0.05
+		done
+	) &
+	UPDATE_LOCK_HOLDER_PID=$!
+	for i in $(seq 1 100); do
+		if update_lock_held; then
+			return 0
+		fi
+		sleep 0.05
+	done
+	log "could not acquire the update lock"
+	exit 1
+}
+
+update_lock_held() {
+	mkdir -p "${STATE}"
+	exec 8>"$(update_lock_path)"
+	if flock -n -x 8; then
+		flock -u 8
+		return 1
+	fi
+	return 0
+}
+
+wait_for_active_update() {
+	in_reboot_window || return 0
+	while update_lock_held; do
+		if ! in_reboot_window; then
+			log "update still running after the 05:50-06:10 Europe/Berlin window; reboot waits until the next 05:50"
+			return 1
+		fi
+		log "waiting for the active update run to finish"
+		sleep "${WAIT_INTERVAL}"
+	done
+}
+
 reboot_if_due() {
 	local inspection
+	wait_for_active_update || return 0
 	"$NEEDRESTART" -r a || log "automatic service restart retry failed"
 	if ! inspection="$("$NEEDRESTART" -b -r l)"; then
 		log "restart inspection failed"
@@ -369,10 +433,12 @@ if [[ "${1:-}" == "--reboot-if-due" ]]; then
 	exit 0
 fi
 
+hold_update_lock
+
 runtime_conf="$(mktemp)"
 notify_conf="$(mktemp)"
 package_snapshot="$(mktemp)"
-trap 'rm -f "${runtime_conf}" "${notify_conf}" "${package_snapshot}"' EXIT
+trap 'release_update_lock_holder; rm -f "${runtime_conf}" "${notify_conf}" "${package_snapshot}"' EXIT
 write_runtime_conf "${runtime_conf}"
 write_notify_conf "${runtime_conf}" "${notify_conf}"
 
