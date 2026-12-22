@@ -1,0 +1,10 @@
+[Unit]
+Description=NMS Prime automatic security updates timer
+
+[Timer]
+OnCalendar=*-*-* 01/2:00:00
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
