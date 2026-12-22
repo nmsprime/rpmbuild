@@ -68,14 +68,14 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 * Tue Dec 22 2026 Patrick Reichel <patrick.reichel@nmsprime.com> - 0.1.0-5
 - Ship runtime fixes: odd-hour updates, leftover-service reboot, 05:50 retry, update-lock wait, and etckeeper commits
 
-* Mon Dec 21 2026 Ole Ernst <ole.ernst@nmsprime.com> - 0.1.0-4
+* Mon Dec 21 2026 Patrick Reichel <patrick.reichel@nmsprime.com> - 0.1.0-4
 - Reboot at night when a kernel update or skipped restart still requires it
 
-* Mon Dec 21 2026 Ole Ernst <ole.ernst@nmsprime.com> - 0.1.0-3
+* Mon Dec 21 2026 Patrick Reichel <patrick.reichel@nmsprime.com> - 0.1.0-3
 - Restart affected services automatically after updates
 
-* Mon Dec 21 2026 Ole Ernst <ole.ernst@nmsprime.com> - 0.1.0-2
+* Mon Dec 21 2026 Patrick Reichel <patrick.reichel@nmsprime.com> - 0.1.0-2
 - Apply same-major.minor patches from untagged repos
 
-* Mon Dec 21 2026 Ole Ernst <ole.ernst@nmsprime.com> - 0.1.0-1
+* Mon Dec 21 2026 Patrick Reichel <patrick.reichel@nmsprime.com> - 0.1.0-1
 - Initial RPM release
