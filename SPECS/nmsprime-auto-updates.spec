@@ -1,6 +1,6 @@
 Name: nmsprime-auto-updates
 Version: 0.1.0
-Release: 5
+Release: 6
 Summary: Automatic security and untagged patch updates for NMS Prime Rocky 9 VMs
 
 Group: Applications/Communications
@@ -31,6 +31,7 @@ install -Dm644 nmsprime-auto-updates.timer %{buildroot}%{_unitdir}/nmsprime-auto
 install -Dm644 nmsprime-auto-updates-reboot.service %{buildroot}%{_unitdir}/nmsprime-auto-updates-reboot.service
 install -Dm644 nmsprime-auto-updates-reboot.timer %{buildroot}%{_unitdir}/nmsprime-auto-updates-reboot.timer
 install -Dm644 needrestart.conf %{buildroot}%{_sysconfdir}/needrestart/conf.d/nmsprime-auto-updates.conf
+install -Dm644 needrestart-blacklist.conf %{buildroot}%{_sysconfdir}/needrestart/conf.d/nmsprime-auto-updates-blacklist.conf
 install -d %{buildroot}%{_sharedstatedir}/nmsprime-auto-updates
 
 %post
@@ -55,8 +56,12 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 %{_unitdir}/nmsprime-auto-updates-reboot.timer
 %dir %{_sharedstatedir}/nmsprime-auto-updates
 %config(noreplace) %{_sysconfdir}/needrestart/conf.d/nmsprime-auto-updates.conf
+%config(noreplace) %{_sysconfdir}/needrestart/conf.d/nmsprime-auto-updates-blacklist.conf
 
 %changelog
+* Tue Dec 22 2026 Patrick Reichel <patrick.reichel@nmsprime.com> - 0.1.0-6
+- Keep needrestart from restarting the auto-update run itself
+
 * Tue Dec 22 2026 Patrick Reichel <patrick.reichel@nmsprime.com> - 0.1.0-5
 - Ship runtime fixes: odd-hour updates, leftover-service reboot, 05:50 retry, update-lock wait, and etckeeper commits
 

@@ -17,13 +17,13 @@ pass() {
 cd "${ROOT}"
 rpmbuild -ba "${SPEC}" >/tmp/nmsprime-auto-updates-rpmbuild.log
 
-RPM="$(find "${ROOT}/RPMS" -name 'nmsprime-auto-updates-0.1.0-5*.rpm' | head -1)"
-[[ -n "${RPM}" && -f "${RPM}" ]] || fail "nmsprime-auto-updates 0.1.0-5 RPM was not built"
+RPM="$(find "${ROOT}/RPMS" -name 'nmsprime-auto-updates-0.1.0-6*.rpm' | head -1)"
+[[ -n "${RPM}" && -f "${RPM}" ]] || fail "nmsprime-auto-updates 0.1.0-6 RPM was not built"
 
 name_version_release="$(rpm -qp --qf '%{NAME} %{VERSION}-%{RELEASE}' "${RPM}")"
-[[ "${name_version_release}" == "nmsprime-auto-updates 0.1.0-5" ]] \
+[[ "${name_version_release}" == "nmsprime-auto-updates 0.1.0-6" ]] \
 	|| fail "built package is ${name_version_release}"
-pass "package is named nmsprime-auto-updates 0.1.0-5"
+pass "package is named nmsprime-auto-updates 0.1.0-6"
 
 requires="$(rpm -qpR "${RPM}")"
 printf '%s\n' "${requires}" | grep -q '^dnf-automatic' \
@@ -45,6 +45,8 @@ printf '%s\n' "${files}" | grep -q 'nmsprime-auto-updates-reboot.service' \
 	|| fail "RPM does not ship the night reboot service"
 printf '%s\n' "${files}" | grep -q '/etc/needrestart/conf.d/nmsprime-auto-updates.conf' \
 	|| fail "RPM does not ship the needrestart drop-in"
+printf '%s\n' "${files}" | grep -q '/etc/needrestart/conf.d/nmsprime-auto-updates-blacklist.conf' \
+	|| fail "RPM does not ship the needrestart blacklist drop-in"
 pass "RPM ships the runner and timer"
 
 runner="$(rpm2cpio "${RPM}" | cpio -i --quiet --to-stdout ./usr/libexec/nmsprime-auto-updates 2>/dev/null || true)"
@@ -65,7 +67,19 @@ printf '%s\n' "${runner}" | grep -q 'saving uncommitted changes in /etc before i
 	|| fail "RPM runner does not commit /etc before installing security updates"
 printf '%s\n' "${runner}" | grep -q 'committing changes in /etc after installing security updates' \
 	|| fail "RPM runner does not commit /etc after installing security updates"
-pass "RPM contains the 0.1.0-5 runtime fixes"
+printf '%s\n' "${runner}" | grep -q -- '--disableplugin=etckeeper,needrestart' \
+	|| fail "RPM runner does not disable the needrestart plugin on its own dnf upgrades"
+pass "RPM contains the 0.1.0-6 runtime fixes"
+
+needrestart_dropin="$(rpm2cpio "${RPM}" | cpio -i --quiet --to-stdout ./etc/needrestart/conf.d/nmsprime-auto-updates-blacklist.conf 2>/dev/null || true)"
+if [[ -z "${needrestart_dropin}" ]]; then
+	needrestart_dropin="$(rpm2cpio "${RPM}" | cpio -i --quiet --to-stdout etc/needrestart/conf.d/nmsprime-auto-updates-blacklist.conf)"
+fi
+printf '%s\n' "${needrestart_dropin}" | grep -q 'blacklist_rc' \
+	|| fail "needrestart drop-in does not blacklist the auto-update services"
+printf '%s\n' "${needrestart_dropin}" | grep -q 'nmsprime-auto-updates' \
+	|| fail "needrestart drop-in does not name the auto-update services"
+pass "needrestart ignores the auto-update services"
 
 timer="$(rpm2cpio "${RPM}" | cpio -i --quiet --to-stdout ./usr/lib/systemd/system/nmsprime-auto-updates.timer 2>/dev/null || true)"
 if [[ -z "${timer}" ]]; then

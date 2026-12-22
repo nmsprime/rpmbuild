@@ -176,7 +176,7 @@ apply_untagged_patches() {
 		return 0
 	fi
 
-	"$DNF" -y --disableplugin=etckeeper upgrade "${packages[@]}"
+	"$DNF" -y --disableplugin=etckeeper,needrestart upgrade "${packages[@]}"
 }
 
 write_notify_conf() {
@@ -243,6 +243,13 @@ is_getty_or_user_session() {
 	return 1
 }
 
+is_auto_update_service() {
+	case "$1" in
+		nmsprime-auto-updates.service|nmsprime-auto-updates-reboot.service) return 0 ;;
+	esac
+	return 1
+}
+
 skipped_system_service() {
 	local inspection="$1"
 	local svc
@@ -250,6 +257,7 @@ skipped_system_service() {
 		svc="${svc#NEEDRESTART-SVC: }"
 		[[ -z "${svc}" ]] && continue
 		is_getty_or_user_session "${svc}" && continue
+		is_auto_update_service "${svc}" && continue
 		return 0
 	done < <(printf '%s\n' "${inspection}" | grep '^NEEDRESTART-SVC:' || true)
 	return 1

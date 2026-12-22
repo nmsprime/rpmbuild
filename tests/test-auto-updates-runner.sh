@@ -562,6 +562,17 @@ test_stale_getty_or_session_does_not_schedule_reboot() {
 	teardown_stub
 }
 
+test_stale_auto_update_service_does_not_schedule_reboot() {
+	setup_stub
+	local output
+	output="$(STUB_NEEDRESTART_SVC=$'nmsprime-auto-updates.service\nnmsprime-auto-updates-reboot.service' run_runner)"
+	[[ ! -f "${REBOOT_LOG}" ]] || fail "stale auto-update service rebooted the VM"
+	printf '%s\n' "$output" | grep -Eqi 'reboot scheduled|05:50' \
+		&& fail "stale auto-update service scheduled a reboot"
+	pass "stale auto-update service does not schedule a reboot"
+	teardown_stub
+}
+
 test_missed_reboot_window_waits_until_next_night() {
 	setup_stub
 	local output
@@ -653,6 +664,14 @@ test_reboot_if_due_ignores_stale_getty_or_session() {
 	STUB_NEEDRESTART_SVC=$'getty@tty1.service\nuser@0.service' run_reboot_if_due >/dev/null
 	[[ ! -f "${REBOOT_LOG}" ]] || fail "stale getty or user session rebooted the VM at 05:50"
 	pass "05:50 path ignores a stale getty or user session"
+	teardown_stub
+}
+
+test_reboot_if_due_ignores_stale_auto_update_service() {
+	setup_stub
+	STUB_NEEDRESTART_SVC=$'nmsprime-auto-updates.service\nnmsprime-auto-updates-reboot.service' run_reboot_if_due >/dev/null
+	[[ ! -f "${REBOOT_LOG}" ]] || fail "stale auto-update service rebooted the VM at 05:50"
+	pass "05:50 path ignores a stale auto-update service"
 	teardown_stub
 }
 
@@ -1103,6 +1122,22 @@ EOF
 	teardown_stub
 }
 
+test_auto_update_disables_needrestart_plugin_for_its_own_package_work() {
+	setup_stub
+	cat > "${STUBDIR}/upgrades" << 'EOF'
+php|8.5.11|8.5.14|remi-modular|untagged
+EOF
+	STUB_OFFICIAL_UPDATES=1 run_runner >/dev/null
+	grep -Eq '^plugins[[:space:]]*=[[:space:]]*0$' "${STUB_LOG}.preflight.conf" \
+		|| fail "official preflight did not disable dnf plugins"
+	grep -Eq '^plugins[[:space:]]*=[[:space:]]*0$' "${STUB_LOG}.conf" \
+		|| fail "official apply did not disable dnf plugins"
+	grep -E 'dnf .*upgrade' "${STUBDIR}/order" | grep -q -- '--disableplugin=.*needrestart' \
+		|| fail "untagged upgrade did not disable the needrestart plugin"
+	pass "this policy disables needrestart plugin hooks on its own package operations"
+	teardown_stub
+}
+
 test_official_security_updates_are_applied
 test_nmsprime_packages_are_not_updated
 test_noop_run_exits_cleanly
@@ -1121,6 +1156,7 @@ test_failed_restart_inspection_schedules_night_reboot
 test_needrestart_failure_without_leftover_service_does_not_reboot
 test_skipped_system_service_schedules_night_reboot
 test_stale_getty_or_session_does_not_schedule_reboot
+test_stale_auto_update_service_does_not_schedule_reboot
 test_missed_reboot_window_waits_until_next_night
 test_failed_update_skips_reboot_even_if_kernel_is_newer
 test_scheduled_reboot_survives_a_later_clean_run
@@ -1130,6 +1166,7 @@ test_reboot_if_due_cancels_when_retry_clears_stale_service
 test_reboot_if_due_reboots_when_stale_service_remains
 test_reboot_if_due_reboots_when_retry_clears_service_but_kernel_is_newer
 test_reboot_if_due_ignores_stale_getty_or_session
+test_reboot_if_due_ignores_stale_auto_update_service
 test_reboot_if_due_missed_window_waits_until_next_night
 test_reboot_if_due_inspect_failure_does_not_reboot_when_nothing_is_due
 test_reboot_if_due_inspect_failure_reboots_when_already_scheduled
@@ -1145,6 +1182,7 @@ test_failed_preflight_skips_etckeeper_commits
 test_failed_untagged_preflight_skips_etckeeper_commits
 test_partial_update_still_commits_changed_packages
 test_auto_update_disables_etckeeper_plugin_for_its_own_package_work
+test_auto_update_disables_needrestart_plugin_for_its_own_package_work
 test_night_reboot_does_not_start_while_update_is_active
 test_night_reboot_can_run_in_the_same_window_after_update
 test_night_reboot_skips_to_next_night_when_window_ends_during_update
