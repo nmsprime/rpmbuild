@@ -178,10 +178,6 @@ in_reboot_window() {
 	[[ "${hour_minute}" > "05:49" && "${hour_minute}" < "06:11" ]]
 }
 
-inspect_restart_state() {
-	"$NEEDRESTART" -b -r l || true
-}
-
 kernel_needs_reboot() {
 	local inspection="$1"
 	printf '%s\n' "${inspection}" | grep -Eq '^NEEDRESTART-KSTA:[[:space:]]*[23]$'
@@ -245,8 +241,15 @@ schedule_or_reboot() {
 
 reboot_if_due() {
 	local inspection
-	inspection="$(inspect_restart_state)"
-	if scheduled_reboot_this_boot || kernel_needs_reboot "${inspection}" || skipped_system_service "${inspection}"; then
+	"$NEEDRESTART" -r a || log "automatic service restart retry failed"
+	if ! inspection="$("$NEEDRESTART" -b -r l)"; then
+		log "restart inspection failed"
+		if scheduled_reboot_this_boot; then
+			schedule_or_reboot "inspect-failed"
+		fi
+		return
+	fi
+	if kernel_needs_reboot "${inspection}" || skipped_system_service "${inspection}"; then
 		schedule_or_reboot "reboot-if-due"
 		return
 	fi

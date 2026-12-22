@@ -80,11 +80,14 @@ if [[ "\${STUB_NEEDRESTART_INSPECT_FAIL:-0}" == "1" && "\$*" == *"-b"* ]]; then
 	echo "stub needrestart inspect failed" >&2
 	exit 1
 fi
+if [[ "\${STUB_NEEDRESTART_CLEARS_ON_RESTART:-0}" == "1" && "\$*" == *"-r a"* && "\$*" != *"-b"* ]]; then
+	: > "${STUBDIR}/needrestart.cleared"
+fi
 if [[ -n "\${STUB_NEEDRESTART_OUTPUT:-}" ]]; then
 	printf '%s\n' "\${STUB_NEEDRESTART_OUTPUT}"
 else
 	printf '%s\n' "NEEDRESTART-KSTA: \${STUB_NEEDRESTART_KSTA:-1}"
-	if [[ -n "\${STUB_NEEDRESTART_SVC:-}" ]]; then
+	if [[ -n "\${STUB_NEEDRESTART_SVC:-}" && ! -f "${STUBDIR}/needrestart.cleared" ]]; then
 		printf '%s\n' "\${STUB_NEEDRESTART_SVC}" | while IFS= read -r svc; do
 			[[ -n "\$svc" ]] && printf 'NEEDRESTART-SVC: %s\n' "\$svc"
 		done
@@ -119,6 +122,25 @@ run_runner() {
 	STUB_NEEDRESTART_SVC="${STUB_NEEDRESTART_SVC:-}" \
 	STUB_NEEDRESTART_SESS="${STUB_NEEDRESTART_SESS:-}" \
 	"${RUNNER}"
+}
+
+run_reboot_if_due() {
+	NMSPRIME_AUTO_UPDATES_NOW="${NMSPRIME_AUTO_UPDATES_NOW:-2026-12-22 05:55}" \
+	NMSPRIME_AUTO_UPDATES_CONF="${CONF}" \
+	NMSPRIME_AUTO_UPDATES_DNF_AUTOMATIC="${STUBDIR}/dnf-automatic" \
+	NMSPRIME_AUTO_UPDATES_DNF="${STUBDIR}/dnf" \
+	NMSPRIME_AUTO_UPDATES_UPGRADES="${STUBDIR}/upgrades" \
+	NMSPRIME_AUTO_UPDATES_REBOOT="${STUBDIR}/reboot" \
+	NMSPRIME_AUTO_UPDATES_NEEDRESTART="${STUBDIR}/needrestart" \
+	NMSPRIME_AUTO_UPDATES_STATE="${STUBDIR}/state" \
+	NMSPRIME_AUTO_UPDATES_BOOT_ID="${NMSPRIME_AUTO_UPDATES_BOOT_ID:-test-boot}" \
+	STUB_NEEDRESTART_FAIL="${STUB_NEEDRESTART_FAIL:-0}" \
+	STUB_NEEDRESTART_INSPECT_FAIL="${STUB_NEEDRESTART_INSPECT_FAIL:-0}" \
+	STUB_NEEDRESTART_KSTA="${STUB_NEEDRESTART_KSTA:-1}" \
+	STUB_NEEDRESTART_SVC="${STUB_NEEDRESTART_SVC:-}" \
+	STUB_NEEDRESTART_SESS="${STUB_NEEDRESTART_SESS:-}" \
+	STUB_NEEDRESTART_CLEARS_ON_RESTART="${STUB_NEEDRESTART_CLEARS_ON_RESTART:-0}" \
+	"${RUNNER}" --reboot-if-due
 }
 
 test_official_security_updates_are_applied() {
@@ -424,20 +446,99 @@ test_reboot_if_due_reboots_in_window_without_updating() {
 	[[ ! -f "${REBOOT_LOG}" ]] || fail "daytime kernel run rebooted immediately"
 	: > "${STUBDIR}/order"
 	rm -f "${STUB_LOG}.args" "${STUB_LOG}.conf"
-	NMSPRIME_AUTO_UPDATES_NOW="2026-12-22 05:55" \
-		NMSPRIME_AUTO_UPDATES_CONF="${CONF}" \
-		NMSPRIME_AUTO_UPDATES_DNF_AUTOMATIC="${STUBDIR}/dnf-automatic" \
-		NMSPRIME_AUTO_UPDATES_DNF="${STUBDIR}/dnf" \
-		NMSPRIME_AUTO_UPDATES_UPGRADES="${STUBDIR}/upgrades" \
-		NMSPRIME_AUTO_UPDATES_REBOOT="${STUBDIR}/reboot" \
-		NMSPRIME_AUTO_UPDATES_NEEDRESTART="${STUBDIR}/needrestart" \
-		NMSPRIME_AUTO_UPDATES_STATE="${STUBDIR}/state" \
-		NMSPRIME_AUTO_UPDATES_BOOT_ID="test-boot" \
-		"${RUNNER}" --reboot-if-due >/dev/null
+	STUB_NEEDRESTART_KSTA=3 run_reboot_if_due >/dev/null
 	[[ -f "${REBOOT_LOG}" ]] || fail "due night reboot did not run in the window"
 	[[ ! -f "${STUB_LOG}.args" ]] || fail "night reboot path applied official updates"
 	grep -q 'upgrade' "${STUBDIR}/order" && fail "night reboot path applied helper updates"
 	pass "night reboot path reboots in the window without applying updates"
+	teardown_stub
+}
+
+test_reboot_if_due_retries_automatic_restart_once() {
+	setup_stub
+	STUB_NEEDRESTART_KSTA=3 run_runner >/dev/null
+	: > "${STUBDIR}/needrestart.log"
+	run_reboot_if_due >/dev/null
+	local restart_attempts
+	restart_attempts="$(grep -- '-r a' "${STUBDIR}/needrestart.log" | grep -vc -- '-b' || true)"
+	[[ "${restart_attempts}" -eq 1 ]] \
+		|| fail "05:50 path ran automatic needrestart ${restart_attempts} times, expected 1"
+	pass "05:50 path retries automatic needrestart once"
+	teardown_stub
+}
+
+test_reboot_if_due_cancels_when_retry_clears_stale_service() {
+	setup_stub
+	STUB_NEEDRESTART_SVC='NetworkManager.service' run_runner >/dev/null
+	[[ -f "${STUBDIR}/state/reboot-required" ]] || fail "leftover stale service did not record the night reboot"
+	STUB_NEEDRESTART_SVC='NetworkManager.service' \
+		STUB_NEEDRESTART_CLEARS_ON_RESTART=1 \
+		run_reboot_if_due >/dev/null
+	[[ ! -f "${REBOOT_LOG}" ]] || fail "05:50 retry that cleared the stale service still rebooted"
+	[[ ! -f "${STUBDIR}/state/reboot-required" ]] || fail "cleared stale service left the night reboot scheduled"
+	pass "05:50 retry cancels the reboot when stale services clear"
+	teardown_stub
+}
+
+test_reboot_if_due_reboots_when_stale_service_remains() {
+	setup_stub
+	STUB_NEEDRESTART_SVC='NetworkManager.service' run_runner >/dev/null
+	STUB_NEEDRESTART_SVC='NetworkManager.service' run_reboot_if_due >/dev/null
+	[[ -f "${REBOOT_LOG}" ]] || fail "leftover stale service did not reboot in the 05:50 window"
+	pass "05:50 path reboots when a stale system service remains"
+	teardown_stub
+}
+
+test_reboot_if_due_ignores_stale_getty_or_session() {
+	setup_stub
+	STUB_NEEDRESTART_SVC=$'getty@tty1.service\nuser@0.service' run_runner >/dev/null
+	STUB_NEEDRESTART_SVC=$'getty@tty1.service\nuser@0.service' run_reboot_if_due >/dev/null
+	[[ ! -f "${REBOOT_LOG}" ]] || fail "stale getty or user session rebooted the VM at 05:50"
+	pass "05:50 path ignores a stale getty or user session"
+	teardown_stub
+}
+
+test_reboot_if_due_missed_window_waits_until_next_night() {
+	setup_stub
+	STUB_NEEDRESTART_KSTA=3 run_runner >/dev/null
+	local output
+	output="$(NMSPRIME_AUTO_UPDATES_NOW="2026-12-22 10:00" STUB_NEEDRESTART_KSTA=3 run_reboot_if_due)"
+	[[ ! -f "${REBOOT_LOG}" ]] || fail "missed 05:50 window rebooted immediately"
+	printf '%s\n' "$output" | grep -Eqi '05:50|next' \
+		|| fail "missed 05:50 window did not wait until the next night"
+	pass "missed 05:50 window waits until the next night"
+	teardown_stub
+}
+
+test_reboot_if_due_inspect_failure_does_not_reboot_when_nothing_is_due() {
+	setup_stub
+	STUB_NEEDRESTART_INSPECT_FAIL=1 run_reboot_if_due >/dev/null
+	[[ ! -f "${REBOOT_LOG}" ]] || fail "failed 05:50 inspection rebooted a VM with nothing scheduled"
+	[[ ! -f "${STUBDIR}/state/reboot-required" ]] || fail "failed 05:50 inspection scheduled a reboot with nothing leftover"
+	pass "failed 05:50 inspection does not reboot when nothing is due"
+	teardown_stub
+}
+
+test_reboot_if_due_reboots_when_retry_clears_service_but_kernel_is_newer() {
+	setup_stub
+	STUB_NEEDRESTART_SVC='NetworkManager.service' STUB_NEEDRESTART_KSTA=3 run_runner >/dev/null
+	[[ -f "${STUBDIR}/state/reboot-required" ]] || fail "newer kernel did not record the night reboot"
+	STUB_NEEDRESTART_SVC='NetworkManager.service' \
+		STUB_NEEDRESTART_KSTA=3 \
+		STUB_NEEDRESTART_CLEARS_ON_RESTART=1 \
+		run_reboot_if_due >/dev/null
+	[[ -f "${REBOOT_LOG}" ]] || fail "cleared stale service cancelled the reboot while a newer kernel was installed"
+	pass "05:50 retry still reboots when a newer kernel remains after stale services clear"
+	teardown_stub
+}
+
+test_reboot_if_due_inspect_failure_reboots_when_already_scheduled() {
+	setup_stub
+	STUB_NEEDRESTART_SVC='NetworkManager.service' run_runner >/dev/null
+	[[ -f "${STUBDIR}/state/reboot-required" ]] || fail "leftover stale service did not record the night reboot"
+	STUB_NEEDRESTART_INSPECT_FAIL=1 run_reboot_if_due >/dev/null
+	[[ -f "${REBOOT_LOG}" ]] || fail "failed 05:50 inspection skipped a scheduled night reboot"
+	pass "failed 05:50 inspection still reboots when a night reboot was already scheduled"
 	teardown_stub
 }
 
@@ -463,3 +564,11 @@ test_missed_reboot_window_waits_until_next_night
 test_failed_update_skips_reboot_even_if_kernel_is_newer
 test_scheduled_reboot_survives_a_later_clean_run
 test_reboot_if_due_reboots_in_window_without_updating
+test_reboot_if_due_retries_automatic_restart_once
+test_reboot_if_due_cancels_when_retry_clears_stale_service
+test_reboot_if_due_reboots_when_stale_service_remains
+test_reboot_if_due_reboots_when_retry_clears_service_but_kernel_is_newer
+test_reboot_if_due_ignores_stale_getty_or_session
+test_reboot_if_due_missed_window_waits_until_next_night
+test_reboot_if_due_inspect_failure_does_not_reboot_when_nothing_is_due
+test_reboot_if_due_inspect_failure_reboots_when_already_scheduled
