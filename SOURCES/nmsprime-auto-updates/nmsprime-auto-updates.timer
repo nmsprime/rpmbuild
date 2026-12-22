@@ -2,7 +2,7 @@
 Description=NMS Prime automatic security updates timer
 
 [Timer]
-OnCalendar=*-*-* 00/2:00:00
+OnCalendar=*-*-* 01/2:00:00
 RandomizedDelaySec=20m
 Persistent=true
 

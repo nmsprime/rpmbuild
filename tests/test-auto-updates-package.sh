@@ -51,11 +51,15 @@ timer="$(rpm2cpio "${RPM}" | cpio -i --quiet --to-stdout ./usr/lib/systemd/syste
 if [[ -z "${timer}" ]]; then
 	timer="$(rpm2cpio "${RPM}" | cpio -i --quiet --to-stdout usr/lib/systemd/system/nmsprime-auto-updates.timer)"
 fi
+printf '%s\n' "${timer}" | grep -q 'OnCalendar=\*-\*-\* 01/2:00:00' \
+	|| fail "timer is not on odd hours every two hours"
 printf '%s\n' "${timer}" | grep -q 'OnCalendar=\*-\*-\* 00/2:00:00' \
-	|| fail "timer is not every two hours"
+	&& fail "timer still runs on even hours"
 printf '%s\n' "${timer}" | grep -q 'RandomizedDelaySec=20m' \
 	|| fail "timer does not add up to 20 minutes of random delay"
-pass "checks run every two hours plus up to 20 minutes of random delay"
+printf '%s\n' "${timer}" | grep -q 'Persistent=true' \
+	|| fail "missed update run would not catch up"
+pass "checks run on odd hours every two hours plus up to 20 minutes of random delay"
 
 reboot_timer="$(rpm2cpio "${RPM}" | cpio -i --quiet --to-stdout ./usr/lib/systemd/system/nmsprime-auto-updates-reboot.timer 2>/dev/null || true)"
 if [[ -z "${reboot_timer}" ]]; then
