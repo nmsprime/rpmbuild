@@ -1,4 +1,47 @@
 #!/bin/bash
+# nmsprime-auto-updates runner.
+#
+# Two entry points:
+#   (no args)         odd-hour update run: official security updates, then
+#                     same-line untagged patches, then service restarts
+#   --reboot-if-due   05:50 path: retry restarts and reboot only if still needed
+#
+# Update run:
+#   flowchart TD
+#     start[Update timer] --> lock[Hold update lock]
+#     lock --> conf[Write runtime and notify configs]
+#     conf --> preflight[Preflight official and untagged updates]
+#     preflight -->|check failed| fail[Exit 1 and retry later]
+#     preflight --> pending{Anything to install?}
+#     pending -->|yes| etcBefore[Snapshot packages and commit dirty /etc]
+#     pending -->|no| official[Run dnf-automatic security updates]
+#     etcBefore --> official
+#     official -->|failed| fail
+#     official --> refresh[Refresh cached package origins]
+#     refresh --> untagged[Apply same-line untagged patches]
+#     untagged -->|failed| partial[Commit /etc if needed and exit 1]
+#     untagged --> etcAfter[If this run planned installs and /etc is dirty, commit /etc]
+#     etcAfter --> restart[needrestart automatic restart twice]
+#     restart --> inspect{needrestart inspection ok?}
+#     inspect -->|no| schedule[Schedule or reboot in 05:50-06:10]
+#     inspect -->|yes| decide{Kernel newer, leftover system service, or reboot already flagged?}
+#     decide -->|yes| schedule
+#     decide -->|no| clear[Clear reboot flag]
+#
+# Night reboot path:
+#   flowchart TD
+#     night[05:50 timer] --> inWindow{Still inside 05:50-06:10?}
+#     inWindow -->|no| retry[needrestart automatic retry once]
+#     inWindow -->|yes| wait{Update lock held?}
+#     wait -->|yes and still in window| wait
+#     wait -->|yes and window ended| later[Leave reboot for next 05:50]
+#     wait -->|no| retry
+#     retry --> inspect{needrestart inspection ok?}
+#     inspect -->|no and reboot already flagged| schedule[Schedule or reboot in the window]
+#     inspect -->|no and no flag| stop[Leave state unchanged]
+#     inspect -->|yes| due{Kernel newer or leftover system service?}
+#     due -->|yes| schedule
+#     due -->|no| cancel[Clear reboot flag]
 set -euo pipefail
 
 CONF="${NMSPRIME_AUTO_UPDATES_CONF:-/etc/nmsprime-auto-updates/automatic.conf}"
@@ -12,6 +55,7 @@ STATE="${NMSPRIME_AUTO_UPDATES_STATE:-/var/lib/nmsprime-auto-updates}"
 WAIT_INTERVAL="${NMSPRIME_AUTO_UPDATES_WAIT_INTERVAL:-1}"
 SCAN_CACHE=""
 
+# Write a message to stdout and to the journal under nmsprime-auto-updates.
 log() {
 	local message="$1"
 	printf '%s\n' "$message"
@@ -20,6 +64,9 @@ log() {
 	fi
 }
 
+# Fill the process scan cache with installed package origins and the names
+# that came from nmsprime-os or nmsprime-prime. Skip the dnf query when the
+# cache files already exist.
 cache_installed_origins() {
 	local origins_cache names_cache name repo
 
@@ -45,6 +92,8 @@ cache_installed_origins() {
 	done < "${origins_cache}"
 }
 
+# Print name|from_repo lines for installed packages, using the scan cache
+# when the update run has created one.
 installed_origins() {
 	if [[ -n "${SCAN_CACHE}" ]]; then
 		cache_installed_origins
@@ -58,11 +107,15 @@ installed_origins() {
 	"$DNF" -q repoquery --installed --qf '%{name}|%{from_repo}\n'
 }
 
+# Drop cached origins after official updates so the untagged scan sees the
+# packages that are installed now.
 refresh_installed_origins() {
 	[[ -n "${SCAN_CACHE}" ]] || return 0
 	rm -f "${SCAN_CACHE}/origins" "${SCAN_CACHE}/nmsprime-names"
 }
 
+# Copy automatic.conf and exclude nmsprime-* plus every package installed
+# from nmsprime-os or nmsprime-prime. Disable dnf plugins for this run.
 write_runtime_conf() {
 	local runtime_conf="$1"
 	local excludes="nmsprime-*"
@@ -91,12 +144,16 @@ write_runtime_conf() {
 	fi
 }
 
+# Strip epoch and RPM release so version compares use the upstream version.
 version_core() {
 	local version="${1#*:}"
 	version="${version%%-*}"
 	printf '%s\n' "$version"
 }
 
+# True when available stays on the installed patch line: same major.minor
+# when the installed version has three parts, otherwise the same major.
+# Two-part versions such as PostgreSQL 16.10 may move to 16.16.
 same_patch_line() {
 	local installed available i1 i2 i3 a1 a2
 	installed="$(version_core "$1")"
@@ -110,6 +167,8 @@ same_patch_line() {
 	fi
 }
 
+# True for nmsprime-* names and for packages installed from nmsprime-os
+# or nmsprime-prime. Those packages stay operator-gated.
 is_nmsprime_package() {
 	local name="$1"
 	local origin_name origin_repo
@@ -130,6 +189,7 @@ is_nmsprime_package() {
 	return 1
 }
 
+# Official repos publish advisory metadata and are handled by dnf-automatic.
 is_official_repo() {
 	case "$1" in
 		baseos|appstream|crb|extras|epel) return 0 ;;
@@ -137,6 +197,9 @@ is_official_repo() {
 	return 1
 }
 
+# Return tagged, untagged, or unknown for a repo id. Official repos are
+# tagged. Other repos are tagged only when updateinfo metadata is present.
+# Cache the result for the rest of this run.
 repo_kind() {
 	local repoid="$1"
 	local cache="" kind
@@ -180,6 +243,8 @@ PY
 	printf '%s\n' "${kind}"
 }
 
+# List available upgrades as name|installed|available|repoid|kind.
+# Tests can stub the whole list through NMSPRIME_AUTO_UPDATES_UPGRADES.
 list_upgrades() {
 	local upgrades name version repoid installed kind
 	local pkg_name pkg_version
@@ -210,6 +275,7 @@ list_upgrades() {
 	done <<< "${upgrades}"
 }
 
+# Choose the newest same-line patch for each untagged, non-NMS Prime package.
 collect_untagged_patches() {
 	local name installed available repoid kind
 	local best_name best_version upgrades
@@ -233,6 +299,8 @@ collect_untagged_patches() {
 	done
 }
 
+# Install the collected untagged patches. Disable etckeeper and needrestart
+# plugins so this runner owns /etc commits and later service restarts.
 apply_untagged_patches() {
 	local packages=()
 	local package collected
@@ -252,6 +320,7 @@ apply_untagged_patches() {
 	"$DNF" -y --disableplugin=etckeeper,needrestart upgrade "${packages[@]}"
 }
 
+# Copy the runtime config and turn it into a notify-only preflight config.
 write_notify_conf() {
 	local runtime_conf="$1"
 	local notify_conf="$2"
@@ -261,6 +330,8 @@ write_notify_conf() {
 	sed -i 's/^download_updates[[:space:]]*=.*/download_updates = no/' "${notify_conf}"
 }
 
+# Return 0 when official security updates are pending, 1 when none are
+# pending, and 2 when the notify-only dnf-automatic check itself failed.
 official_updates_pending() {
 	local notify_conf="$1"
 	local output
@@ -271,12 +342,15 @@ official_updates_pending() {
 	printf '%s\n' "${output}" | grep -Eq 'updates are available|Transaction Summary'
 }
 
+# Return 0 when untagged patches are pending, 1 when none are pending, and
+# 2 when the upgrade scan failed.
 untagged_patches_pending() {
 	local patches
 	patches="$(collect_untagged_patches)" || return 2
 	[[ -n "${patches}" ]]
 }
 
+# Current Europe/Berlin time as YYYY-MM-DD HH:MM. Tests can override it.
 now_berlin() {
 	if [[ -n "${NMSPRIME_AUTO_UPDATES_NOW:-}" ]]; then
 		if [[ -f "${NMSPRIME_AUTO_UPDATES_NOW}" ]]; then
@@ -289,6 +363,7 @@ now_berlin() {
 	TZ=Europe/Berlin date '+%Y-%m-%d %H:%M'
 }
 
+# Boot id used to keep a scheduled reboot tied to the current boot.
 current_boot_id() {
 	if [[ -n "${NMSPRIME_AUTO_UPDATES_BOOT_ID:-}" ]]; then
 		printf '%s\n' "${NMSPRIME_AUTO_UPDATES_BOOT_ID}"
@@ -297,6 +372,7 @@ current_boot_id() {
 	cat /proc/sys/kernel/random/boot_id
 }
 
+# True during 05:50-06:10 Europe/Berlin.
 in_reboot_window() {
 	local now hour_minute
 	now="$(now_berlin)"
@@ -304,11 +380,13 @@ in_reboot_window() {
 	[[ "${hour_minute}" > "05:49" && "${hour_minute}" < "06:11" ]]
 }
 
+# True when needrestart reports that a newer kernel is installed.
 kernel_needs_reboot() {
 	local inspection="$1"
 	printf '%s\n' "${inspection}" | grep -Eq '^NEEDRESTART-KSTA:[[:space:]]*[23]$'
 }
 
+# Getty and user sessions must not decide a night reboot.
 is_getty_or_user_session() {
 	case "$1" in
 		getty@*|user@*) return 0 ;;
@@ -316,6 +394,7 @@ is_getty_or_user_session() {
 	return 1
 }
 
+# The auto-update units themselves must not decide a night reboot.
 is_auto_update_service() {
 	case "$1" in
 		nmsprime-auto-updates.service|nmsprime-auto-updates-reboot.service) return 0 ;;
@@ -323,6 +402,8 @@ is_auto_update_service() {
 	return 1
 }
 
+# True when needrestart still lists a leftover stale service other than
+# getty, a user session, or the auto-update units.
 skipped_system_service() {
 	local inspection="$1"
 	local svc
@@ -336,10 +417,12 @@ skipped_system_service() {
 	return 1
 }
 
+# Path of the flag that remembers a night reboot across later daytime runs.
 reboot_flag_path() {
 	printf '%s\n' "${STATE}/reboot-required"
 }
 
+# True when this boot already recorded a pending night reboot.
 scheduled_reboot_this_boot() {
 	local flag boot_id
 	flag="$(reboot_flag_path)"
@@ -348,6 +431,7 @@ scheduled_reboot_this_boot() {
 	[[ "${boot_id}" == "$(current_boot_id)" ]]
 }
 
+# Record that a reboot is still required on this boot.
 write_reboot_flag() {
 	local reason="$1"
 	mkdir -p "${STATE}"
@@ -357,10 +441,13 @@ reason=${reason}
 EOF
 }
 
+# Drop the pending night-reboot flag.
 clear_reboot_flag() {
 	rm -f "$(reboot_flag_path)"
 }
 
+# Reboot immediately inside 05:50-06:10, otherwise keep the flag and wait
+# for the next night window.
 schedule_or_reboot() {
 	local reason="$1"
 	write_reboot_flag "${reason}"
@@ -373,14 +460,18 @@ schedule_or_reboot() {
 	log "reboot scheduled for the next 05:50 Europe/Berlin window"
 }
 
+# True when the etckeeper binary is available.
 etckeeper_available() {
 	[[ -x "${ETCKEEPER}" ]] || command -v "${ETCKEEPER}" >/dev/null 2>&1
 }
 
+# True when /etc already has an etckeeper repository. This runner never
+# initializes one.
 etckeeper_initialized() {
 	[[ -d "${ETC_DIR}/.git" || -d "${ETC_DIR}/.hg" || -d "${ETC_DIR}/.bzr" || -d "${ETC_DIR}/_darcs" ]]
 }
 
+# Log why /etc commits are skipped. Return 0 when commits should be skipped.
 log_etckeeper_skip() {
 	if ! etckeeper_available; then
 		log "etckeeper is not installed; continuing without /etc commits"
@@ -393,6 +484,8 @@ log_etckeeper_skip() {
 	return 1
 }
 
+# Save dirty /etc before installing packages. A failed commit is logged and
+# does not block security updates.
 commit_etc_before_updates() {
 	log_etckeeper_skip && return 0
 	if "$ETCKEEPER" unclean -d "${ETC_DIR}"; then
@@ -401,6 +494,8 @@ commit_etc_before_updates() {
 	fi
 }
 
+# Record the installed package list so the post-update commit can name what
+# changed.
 snapshot_installed_packages() {
 	local snapshot="$1"
 	if etckeeper_available; then
@@ -410,6 +505,8 @@ snapshot_installed_packages() {
 	rpm -qa --qf '%|epoch?{%{epoch}}:{0}|:%{name}-%{version}-%{release}.%{arch}\n' | LC_COLLATE=C sort > "${snapshot}"
 }
 
+# After a run that planned to install packages, commit /etc if it is dirty.
+# Include the RPM package tokens that changed since the pre-update snapshot.
 commit_etc_after_updates() {
 	local snapshot="$1"
 	local current changes
@@ -432,12 +529,14 @@ commit_etc_after_updates() {
 		|| log "post-update /etc commit failed; continuing with service restarts"
 }
 
+# Path of the lock that marks an update run as active.
 update_lock_path() {
 	printf '%s\n' "${STATE}/update.lock"
 }
 
 UPDATE_LOCK_HOLDER_PID=""
 
+# Stop the background process that holds the update lock.
 release_update_lock_holder() {
 	if [[ -n "${UPDATE_LOCK_HOLDER_PID}" ]]; then
 		kill "${UPDATE_LOCK_HOLDER_PID}" 2>/dev/null || true
@@ -446,6 +545,8 @@ release_update_lock_holder() {
 	fi
 }
 
+# Start a background holder that keeps the exclusive update lock until this
+# runner exits. The night reboot path waits on that lock.
 hold_update_lock() {
 	local runner_pid i
 	mkdir -p "${STATE}"
@@ -468,6 +569,7 @@ hold_update_lock() {
 	exit 1
 }
 
+# True when another process currently holds the update lock.
 update_lock_held() {
 	mkdir -p "${STATE}"
 	exec 8>"$(update_lock_path)"
@@ -478,6 +580,9 @@ update_lock_held() {
 	return 0
 }
 
+# On the 05:50 path, wait while an update run is active and the clock is
+# still inside 05:50-06:10. If the window ends first, leave the reboot for
+# the next night. Outside the window, return immediately.
 wait_for_active_update() {
 	in_reboot_window || return 0
 	while update_lock_held; do
@@ -490,6 +595,9 @@ wait_for_active_update() {
 	done
 }
 
+# 05:50 path: wait for any active update, retry automatic restarts once,
+# then reboot if a newer kernel or leftover system service remains. If
+# inspection fails, reboot only when this boot already has the reboot flag.
 reboot_if_due() {
 	local inspection
 	wait_for_active_update || return 0
@@ -509,11 +617,14 @@ reboot_if_due() {
 	log "no night reboot is due"
 }
 
+# Night reboot timer enters here and does not install packages.
 if [[ "${1:-}" == "--reboot-if-due" ]]; then
 	reboot_if_due
 	exit 0
 fi
 
+# Update timer: lock, preflight, optional /etc commit, official updates,
+# untagged patches, service restarts, then the night-reboot decision.
 hold_update_lock
 
 SCAN_CACHE="$(mktemp -d)"
